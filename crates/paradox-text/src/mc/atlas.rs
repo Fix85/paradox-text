@@ -70,10 +70,18 @@ impl McAtlas {
         }
     }
 
+    /// True if a page can hold `w * h` texels at all. A glyph that fails this never gets a slot,
+    /// however empty the pool is, so its pixels need not be produced to find that out.
+    #[inline]
+    pub(super) fn fits(w: u32, h: u32) -> bool {
+        w != 0 && h != 0 && w <= PAGE_SIDE && h <= PAGE_SIDE
+    }
+
     /// Places `rgba` (`w * h` texels). `None` when the pool is full: the caller lets vanilla draw
-    /// this string and the pool is cleared at the next [`McAtlas::reset_if_full`].
+    /// this string and the pool is cleared at the next [`McAtlas::reset_if_full`]. Also `None`,
+    /// with the pool left as it is, for a size no page can hold.
     pub fn place(&mut self, w: u32, h: u32, rgba: Vec<u8>) -> Option<Slot> {
-        if w == 0 || h == 0 || w > PAGE_SIDE || h > PAGE_SIDE {
+        if !Self::fits(w, h) {
             return None;
         }
         let size = size2(w as i32, h as i32);

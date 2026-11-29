@@ -87,3 +87,7 @@ native side reports its version (`nativeVersion`); Java refuses a library whose 
 differs from its own and leaves text to vanilla instead of reading a layout it does not know.
 Every native function catches panics and turns them into a neutral answer, with the message kept
 for `ParadoxTextNative.lastError()`.
+
+A failed allocation is not a panic: it ends the process. So the `mc` loaders bound every number a
+pack declares (PNG dimensions, `size_overrides` spans, cell sizes) before it sizes a buffer or a
+loop, by vanilla's own limit where there is one and by the atlas page otherwise.

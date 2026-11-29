@@ -4,6 +4,14 @@ Versions follow [SemVer](https://semver.org). The Java classes and the native li
 on major and minor; a change to the `ParadoxTextHost` contract or to the byte layouts between them
 bumps the minor version (major from 1.0 on).
 
+## Unreleased
+
+- A resource pack no longer decides how much the native side allocates or how long it loops. A
+  sheet whose PNG header declares more than the game itself can load (an RGBA copy past 2 GiB) is
+  refused before its buffers are allocated; a `unihex` `size_overrides` span is no longer walked
+  column by column for every glyph when fonts load; a glyph no atlas page can hold goes back to
+  vanilla before its pixels are copied or unpacked.
+
 ## 0.3.0 (2026-11-29)
 
 First public release, as a standalone Fabric mod and a library.

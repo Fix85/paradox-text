@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use paradox_text::mc::cpu::{Canvas, CpuAtlas};
 use paradox_text::mc::prepare::wire;
+use paradox_text::mc::provider::{decode_png, unihex_blank, unihex_rgba};
 use paradox_text::mc::{
-    BOLD, GlyphRef, ITALIC, McText, OBFUSCATED, Outcome, PackSet, Prepared, Q_EFFECT, Q_EXTRA,
-    Q_ITALIC, STRIKETHROUGH, StyleRef, UNDERLINE,
+    BOLD, GlyphRef, ITALIC, McText, OBFUSCATED, Outcome, PAGE_SIDE, PackSet, Prepared, Q_EFFECT,
+    Q_EXTRA, Q_ITALIC, STRIKETHROUGH, StyleRef, UNDERLINE,
 };
 
 const WHITE: u32 = 0xFFFF_FFFF;
@@ -442,4 +443,151 @@ fn pixels_come_out_like_the_text_shader_draws_them() {
     // Under the glyph's last row (row 6 -> GUI y 8): shadow row at GUI y 9, pixel 18.
     assert_eq!(c.pixel(6, 18), WHITE_SHADOW);
     assert_eq!(c.pixel(30, 30), 0xFF00_0000);
+}
+
+/// The checksum a PNG chunk ends with: CRC-32 of its type and data.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut body = kind.to_vec();
+    body.extend_from_slice(data);
+    let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
+    chunk.extend_from_slice(&body);
+    chunk.extend_from_slice(&crc32(&body).to_be_bytes());
+    chunk
+}
+
+/// A well-formed PNG whose header declares `w * h` RGBA pixels and whose data holds none of them.
+fn png_declaring(w: u32, h: u32) -> Vec<u8> {
+    let mut header: Vec<u8> = Vec::new();
+    header.extend_from_slice(&w.to_be_bytes());
+    header.extend_from_slice(&h.to_be_bytes());
+    // 8 bits a channel, RGBA, deflate, adaptive filtering, not interlaced.
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend(png_chunk(b"IHDR", &header));
+    // The zlib stream of no bytes at all.
+    png.extend(png_chunk(b"IDAT", &[0x78u8, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]));
+    png.extend(png_chunk(b"IEND", &[]));
+    png
+}
+
+#[test]
+fn a_sheet_too_large_for_the_game_is_refused_on_its_header_alone() {
+    // Sixty-five bytes that declare a million pixels squared. stb_image, which reads sheets for
+    // vanilla, refuses an image whose RGBA copy passes 2 GiB, and the provider is skipped alone.
+    // The same must happen here before the header sizes a decode buffer: this one would be four
+    // terabytes, and an allocator's refusal ends the process, not the call.
+    let huge = png_declaring(1_000_000, 1_000_000);
+    assert_eq!(huge.len(), 65);
+    assert!(decode_png(&huge).is_err());
+    // 32768 x 16384 RGBA is one byte more than an `int` counts.
+    assert!(decode_png(&png_declaring(32_768, 16_384)).is_err());
+
+    let pack = Pack::new("header");
+    pack.file("t/textures/font/huge.png", &huge);
+    pack.font("t:main", serde_json::json!([
+        { "type": "bitmap", "file": "t:font/huge.png", "ascent": 7, "chars": ["A"] },
+        { "type": "space", "advances": { "A": 3 } }
+    ]));
+    let mut mc = McText::new(4);
+    let report = mc.load_packs(&PackSet::new([pack.root.clone()]), false, false);
+    assert_eq!(report.failed_providers.len(), 1, "{report:?}");
+    let f = mc.font_id("t:main");
+    assert_eq!(advance_sum(&mut mc, f, "A", false), 3.0, "the next provider has it, as in vanilla");
+}
+
+#[test]
+fn a_size_override_costs_the_same_whatever_span_it_declares() {
+    let pack = Pack::new("span");
+    pack.file(
+        "t/font/glyphs.hex",
+        b"0041:0000000018242442427E424242420000\n0042:00000000000000000000000000000000\n",
+    );
+    // Vanilla's codec takes any two integers as `left` and `right`. Neither decides how long the
+    // font takes to load, and a glyph is not unpacked at a width no atlas page has: at sixty-four
+    // bytes a column the first span below would be 128 GB of pixels.
+    let span = |left: i32, right: i32| {
+        serde_json::json!([
+            { "type": "unihex", "hex_file": "t:font/glyphs.hex",
+              "size_overrides": [ { "from": "A", "to": "B", "left": left, "right": right } ] }
+        ])
+    };
+    pack.font("t:wide", span(0, 2_000_000_000));
+    pack.font("t:all", span(i32::MIN, i32::MAX));
+    // A range of code points wider than the provider still reaches each of its glyphs.
+    pack.font("t:every", serde_json::json!([
+        { "type": "unihex", "hex_file": "t:font/glyphs.hex",
+          "size_overrides": [ { "from": "\u{0}", "to": "\u{10FFFF}", "left": 0, "right": 3 } ] }
+    ]));
+    let mut mc = engine(&[&pack]);
+    let mut out = Prepared::default();
+    for font in ["t:wide", "t:all"] {
+        let f = mc.font_id(font);
+        assert_ne!(f, 0, "{font}");
+        let st = [style(f, WHITE, 0, 0)];
+        // 'A' has pixels and no atlas page has that width: vanilla draws the string.
+        assert_eq!(mc.prepare(&st, &glyphs("A"), 0, &mut out), Outcome::Vanilla, "{font}");
+        // 'B' has none at any width: there is nothing to place, only the pen moves.
+        assert_eq!(mc.prepare(&st, &glyphs("B"), 0, &mut out), Outcome::Ready, "{font}");
+        assert!(out.quads.is_empty(), "{font}");
+    }
+    assert!(mc.uploads().is_empty(), "no glyph was unpacked");
+    assert_eq!(mc.stats().pages, 0);
+    let f = mc.font_id("t:every");
+    assert_eq!(advance_sum(&mut mc, f, "A", false), 3.0);
+    assert_eq!(advance_sum(&mut mc, f, "B", false), 3.0);
+}
+
+#[test]
+fn unihex_columns_outside_a_row_are_empty_at_any_distance() {
+    for c in 0..32i32 {
+        // One pixel, in column `c` of the last row.
+        let mut rows = [0u32; 16];
+        rows[15] = 1u32 << (31 - c);
+        for left in [i32::MIN, -40, -1, 0, 1, c - 1, c, c + 1, 31, 32, 40] {
+            for right in [i32::MIN, -1, 0, c - 1, c, c + 1, 31, 32, 40, 2_000_000_000, i32::MAX] {
+                let inside = (left..=right).contains(&c);
+                assert_eq!(unihex_blank(&rows, left, right), !inside, "column {c} of {left}..={right}");
+            }
+        }
+    }
+    // The image is as wide as the span says, and only the 32 columns a row has can be set in it.
+    let rows = [0x8000_0001u32; 16];
+    let px = unihex_rgba(&rows, -3, 40);
+    assert_eq!(px.len(), 44 * 16 * 4);
+    for (i, p) in px.chunks_exact(4).enumerate() {
+        let col = (i % 44) as i32 - 3;
+        let want = if col == 0 || col == 31 { [255u8; 4] } else { [0u8; 4] };
+        assert_eq!(p, &want[..], "row {} column {col}", i / 44);
+    }
+}
+
+#[test]
+fn a_cell_no_atlas_page_can_hold_goes_back_to_vanilla_untouched() {
+    let pack = Pack::new("strip");
+    // One opaque cell, a pixel wider than an atlas page.
+    pack.png("t/textures/font/strip.png", PAGE_SIDE + 1, 2, |_, _| [255, 255, 255, 255]);
+    pack.font("t:main", serde_json::json!([
+        { "type": "bitmap", "file": "t:font/strip.png", "height": 2, "ascent": 1, "chars": ["A"] }
+    ]));
+    let mut mc = engine(&[&pack]);
+    let f = mc.font_id("t:main");
+    let mut out = Prepared::default();
+    let st = [style(f, WHITE, 0, 0)];
+    let epoch = mc.begin_frame();
+    assert_eq!(mc.prepare(&st, &glyphs("A"), 0, &mut out), Outcome::Vanilla);
+    assert!(mc.uploads().is_empty(), "the cell was not copied out of its sheet");
+    assert_eq!(mc.stats().pages, 0);
+    // The atlas is not full, only too small for this glyph: nothing is cleared for it.
+    assert_eq!(mc.begin_frame(), epoch);
 }

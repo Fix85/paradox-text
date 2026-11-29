@@ -3,6 +3,13 @@
 
 use rustc_hash::FxHashMap;
 
+use super::glyph::unihex_width;
+
+/// Bytes of RGBA8 in the largest sheet the game itself can hold: stb_image and `NativeImage`,
+/// which read sheets for vanilla, count in `int` and refuse a larger image as too large. A sheet
+/// within this limit also keeps every byte offset into it within `u32`.
+const MAX_SHEET_BYTES: usize = i32::MAX as usize;
+
 /// One provider of a font, after loading: code point to glyph index (or [`super::DELEGATE`]).
 #[derive(Clone, Debug, Default)]
 pub struct Provider {
@@ -66,19 +73,30 @@ impl Sheet {
 
 /// Decodes PNG bytes to RGBA8 the way stb_image does for `NativeImage.read(RGBA)`: grey becomes
 /// three equal channels, missing alpha becomes 255, palettes and `tRNS` expand, 16-bit channels
-/// keep their high byte, and gamma chunks are ignored.
+/// keep their high byte, and gamma chunks are ignored. An image whose RGBA copy would pass 2 GiB
+/// is refused, as it is there.
 pub fn decode_png(bytes: &[u8]) -> Result<Sheet, String> {
+    const TOO_LARGE: &str = "png is larger than the game can load";
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    // Both buffers below are sized by the header alone, and a file of a hundred bytes may declare
+    // any dimensions: the sizes are checked before they are asked of the allocator, whose failure
+    // would end the process instead of this call.
     let size = reader
         .output_buffer_size()
-        .ok_or_else(|| "png output size overflow".to_string())?;
+        .filter(|&size| size <= MAX_SHEET_BYTES)
+        .ok_or_else(|| TOO_LARGE.to_string())?;
     let mut buf = vec![0u8; size];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let raw = &buf[..info.buffer_size()];
     let (w, h) = (info.width, info.height);
-    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .filter(|&len| len <= MAX_SHEET_BYTES)
+        .ok_or_else(|| TOO_LARGE.to_string())?;
+    let mut rgba = vec![0u8; len];
     match info.color_type {
         png::ColorType::Rgba => rgba.copy_from_slice(raw),
         png::ColorType::Rgb => {
@@ -184,14 +202,17 @@ pub fn parse_hex(text: &[u8], mut out: impl FnMut(HexGlyph)) {
 }
 
 /// Renders the columns `left..=right` of sixteen unihex rows to RGBA8 (`unpackBitsToBytes`):
-/// opaque white for a set bit, transparent black otherwise.
+/// opaque white for a set bit, transparent black otherwise. The image is as wide as the span, so
+/// a caller that takes the span from a pack checks it first.
 pub fn unihex_rgba(rows: &[u32], left: i32, right: i32) -> Vec<u8> {
-    let width = (right - left + 1).max(0) as usize;
+    let width = unihex_width(left, right).max(0) as usize;
     let mut out = vec![0u8; width * 16 * 4];
+    // A row has 32 columns. A size override may span any range of integers, and whatever lies
+    // outside the row stays transparent without being visited.
     for (y, &line) in rows.iter().take(16).enumerate() {
-        for (i, col) in (left..=right).enumerate() {
-            let j = 31 - col;
-            if (0..32).contains(&j) && (line >> j) & 1 != 0 {
+        for col in left.max(0)..=right.min(31) {
+            let i = (i64::from(col) - i64::from(left)) as usize;
+            if i < width && (line >> (31 - col)) & 1 != 0 {
                 let o = (y * width + i) * 4;
                 out[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
             }
@@ -202,14 +223,19 @@ pub fn unihex_rgba(rows: &[u32], left: i32, right: i32) -> Vec<u8> {
 
 /// True if no column in `left..=right` of the rows has a set bit.
 pub fn unihex_blank(rows: &[u32], left: i32, right: i32) -> bool {
-    let mut mask = 0u32;
-    for col in left..=right {
-        let j = 31 - col;
-        if (0..32).contains(&j) {
-            mask |= 1 << j;
-        }
-    }
+    let mask = column_mask(left, right);
     rows.iter().all(|r| r & mask == 0)
+}
+
+/// The bits of columns `left..=right` in a row, column 0 in the most significant bit. Only the
+/// 32 columns a row has count, so the cost does not depend on the range a size override declares.
+fn column_mask(left: i32, right: i32) -> u32 {
+    let (first, last) = (left.max(0), right.min(31));
+    if first > last {
+        return 0;
+    }
+    let count = (last - first + 1) as u32;
+    (u32::MAX >> (32 - count)) << (31 - last)
 }
 
 /// Code points a TrueType/OpenType font maps to a real glyph, as FreeType's

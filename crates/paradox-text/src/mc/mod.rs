@@ -250,10 +250,20 @@ impl McText {
         });
         for o in overrides {
             let (from, to) = (o[0].max(0) as u32, o[1].max(0) as u32);
-            for cp in from..=to {
-                if let Some(entry) = parsed.get_mut(&cp) {
-                    entry.1 = o[2];
-                    entry.2 = o[3];
+            // A range may span every code point: visit whichever is fewer, it or the glyphs.
+            if (to.saturating_sub(from) as usize) < parsed.len() {
+                for cp in from..=to {
+                    if let Some(entry) = parsed.get_mut(&cp) {
+                        entry.1 = o[2];
+                        entry.2 = o[3];
+                    }
+                }
+            } else {
+                for (cp, entry) in &mut parsed {
+                    if (from..=to).contains(cp) {
+                        entry.1 = o[2];
+                        entry.2 = o[3];
+                    }
                 }
             }
         }
@@ -392,7 +402,8 @@ impl McText {
         self.resolve_non_fishy(font, pick)
     }
 
-    /// The glyph's atlas page and UVs, placing it on first use. `None` when the atlas is full.
+    /// The glyph's atlas page and UVs, placing it on first use. `None` when the atlas is full, or
+    /// when no page could hold the glyph at all.
     #[inline]
     fn ensure_slot(&mut self, g: u32) -> Option<(u16, [f32; 4])> {
         let gi = g as usize;
@@ -409,6 +420,11 @@ impl McText {
         }
         let def = self.glyphs[gi];
         let (w, h) = def.pixel_size();
+        // The pack declares this size (a size override, a sheet cell of any extent): check it
+        // before it sizes a copy of pixels that no page can take.
+        if !McAtlas::fits(w, h) {
+            return None;
+        }
         let rgba = match def.pixels {
             Pixels::Empty => return None,
             Pixels::Sheet { sheet, x, y, w, h } => {

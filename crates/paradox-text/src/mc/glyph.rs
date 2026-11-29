@@ -98,7 +98,7 @@ impl GlyphDef {
         match self.pixels {
             Pixels::Empty => (0, 0),
             Pixels::Sheet { w, h, .. } => (u32::from(w), u32::from(h)),
-            Pixels::Unihex { left, right, .. } => ((right - left + 1).max(0) as u32, 16),
+            Pixels::Unihex { left, right, .. } => (unihex_width(left, right).max(0) as u32, 16),
             Pixels::Missing | Pixels::White => (5, 8),
         }
     }
@@ -149,7 +149,7 @@ impl GlyphDef {
 
     /// A `unihex` glyph (`UnihexProvider.Glyph`): half-pixel offsets, oversample 2, 16 rows.
     pub fn unihex(rows: u32, left: i32, right: i32, blank: bool) -> Self {
-        let width = right - left + 1;
+        let width = unihex_width(left, right);
         let oversample = 2.0f32;
         let l = 0.0f32;
         Self {
@@ -187,6 +187,13 @@ impl GlyphDef {
 pub fn mth_ceil(v: f32) -> i32 {
     let i = v as i32;
     if v > i as f32 { i + 1 } else { i }
+}
+
+/// `UnihexProvider.Glyph.width()`: `right - left + 1` in Java's wrapping `int`. A pack's
+/// `size_overrides` may put any two integers here, so the subtraction must not trap.
+#[inline]
+pub fn unihex_width(left: i32, right: i32) -> i32 {
+    right.wrapping_sub(left).wrapping_add(1)
 }
 
 /// The advance of a bitmap cell: `(int) (0.5 + (double) (actualWidth * scale)) + 1`.
