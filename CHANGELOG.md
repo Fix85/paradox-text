@@ -6,6 +6,18 @@ bumps the minor version (major from 1.0 on).
 
 ## Unreleased
 
+- Less work per string, with the same quads and the same byte layouts.
+  - A cache miss no longer asks the JVM for the address and capacity of its two buffers: Java
+    keeps the addresses and calls the new `ParadoxTextNative.prepareAt`. `prepare` stays, and is
+    what the Java classes fall back to with a 0.3.0 library.
+  - The input and output buffers are written and read through views made once per buffer, so a
+    miss allocates only the geometry it keeps.
+  - A cache hit is one object: a string on a single atlas page is its own renderable. The cache
+    keeps an entry's key and check fields side by side.
+  - `§k` text, which is prepared again every frame, takes its random glyphs from a table settled
+    once per font instead of walking the providers per glyph.
+  - `wire::decode` and `wire::encode` copy whole records.
+
 - A resource pack no longer decides how much the native side allocates or how long it loops. A
   sheet whose PNG header declares more than the game itself can load (an RGBA copy past 2 GiB) is
   refused before its buffers are allocated; a `unihex` `size_overrides` span is no longer walked

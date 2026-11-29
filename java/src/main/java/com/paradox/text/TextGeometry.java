@@ -1,6 +1,8 @@
 package com.paradox.text;
 
 import java.nio.ByteBuffer;
+import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
 
 /**
  * A prepared string, immutable and position-free: the quads {@code paradox-text} produced at
@@ -17,6 +19,12 @@ final class TextGeometry {
 	static final int F_ITALIC = 1;
 	static final int F_EXTRA = 2;
 	static final int F_EFFECT = 4;
+
+	/** The output header in four-byte words; runs and quads follow it. */
+	private static final int HEADER_WORDS = 10;
+	/** Shared by every string without quads (spaces, empty lines). */
+	private static final float[] NO_FLOATS = new float[0];
+	private static final int[] NO_INTS = new int[0];
 
 	final float[] floats;
 	final int[] ints;
@@ -41,25 +49,26 @@ final class TextGeometry {
 		this.bytes = floats.length * 4 + ints.length * 4 + runs.length * 4 + 64;
 	}
 
-	/** Reads the output of {@link ParadoxTextNative#prepare} (little endian). */
-	static TextGeometry read(ByteBuffer b) {
-		int quadCount = b.getInt(0);
-		int runCount = b.getInt(4);
-		float l = b.getFloat(16), t = b.getFloat(20), r = b.getFloat(24), bt = b.getFloat(28);
-		int flags = b.getInt(32);
-		int off = 40;
-		int[] runs = new int[runCount * 2];
-		b.position(off);
-		b.asIntBuffer().get(runs);
-		off += runCount * 8;
-		float[] f = new float[quadCount * FLOATS];
-		b.position(off);
-		b.asFloatBuffer().get(f);
-		off += f.length * 4;
-		int[] n = new int[quadCount * INTS];
-		b.position(off);
-		b.asIntBuffer().get(n);
-		b.position(0);
+	/**
+	 * Reads the output of {@link ParadoxTextNative#prepare} through two little-endian views of the
+	 * whole output buffer. The caller makes them once per buffer: every field is a four-byte word,
+	 * so runs and quads are three bulk copies out of views that already exist, and reading a
+	 * string allocates only what the geometry keeps.
+	 */
+	static TextGeometry read(IntBuffer ints, FloatBuffer floats) {
+		int quadCount = ints.get(0);
+		int runCount = ints.get(1);
+		float l = floats.get(4), t = floats.get(5), r = floats.get(6), bt = floats.get(7);
+		int flags = ints.get(8);
+		int at = HEADER_WORDS;
+		int[] runs = runCount == 0 ? NO_INTS : new int[runCount * 2];
+		ints.get(at, runs, 0, runs.length);
+		at += runs.length;
+		float[] f = quadCount == 0 ? NO_FLOATS : new float[quadCount * FLOATS];
+		floats.get(at, f, 0, f.length);
+		at += f.length;
+		int[] n = quadCount == 0 ? NO_INTS : new int[quadCount * INTS];
+		ints.get(at, n, 0, n.length);
 		return new TextGeometry(f, n, runs, (flags & 2) != 0, l, t, r, bt, (flags & 1) != 0);
 	}
 

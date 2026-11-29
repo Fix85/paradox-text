@@ -7,6 +7,8 @@ package com.paradox.text;
  * <p>An open-addressing table on a 64-bit key: a lookup is a few array reads and no allocation.
  * Each entry also keeps the fields the key was mixed from and is checked against them, so two
  * strings can only meet on a full 64-bit collision of the same length, colour and background.
+ * An entry's key, those fields and its frame of last use sit side by side in one array, so a hit
+ * reads one place in it and one reference, whatever the size of the table.
  *
  * <p>Strings vanilla has to draw (a {@code ttf} glyph) are cached too, as {@link #VANILLA}, so they
  * do not reach the native side every frame either. Entries not used for {@link #STALE_FRAMES}
@@ -18,13 +20,15 @@ final class PreparedTextCache {
 
 	private static final int STALE_FRAMES = 600;
 	private static final long MAX_BYTES = 32L * 1024 * 1024;
+	/**
+	 * Longs per entry of {@link #table}: the key (0 for a free entry), then colour and background,
+	 * then length and frame of last use, each pair as the high and low half of one long.
+	 */
+	private static final int ENTRY = 3;
 
-	private long[] keys = new long[1 << 13];
+	private long[] table = new long[(1 << 13) * ENTRY];
+	/** One value per entry; its length is the capacity, a power of two. */
 	private Object[] values = new Object[1 << 13];
-	private int[] lengths = new int[1 << 13];
-	private int[] colors = new int[1 << 13];
-	private int[] backgrounds = new int[1 << 13];
-	private int[] lastUsed = new int[1 << 13];
 	private int size;
 	private long bytes;
 	private int frame;
@@ -37,20 +41,27 @@ final class PreparedTextCache {
 		return k == 0 ? 1 : k;
 	}
 
+	private static long pair(int high, int low) {
+		return ((long) high << 32) | (low & 0xFFFFFFFFL);
+	}
+
 	void nextFrame() {
 		frame++;
 	}
 
 	Object get(long key, int length, int color, int background) {
-		int mask = keys.length - 1;
+		long[] t = table;
+		int mask = values.length - 1;
+		long tint = pair(color, background);
 		int i = (int) (key ^ (key >>> 32)) & mask;
 		while (true) {
-			long k = keys[i];
+			int at = i * ENTRY;
+			long k = t[at];
 			if (k == 0) {
 				return null;
 			}
-			if (k == key && lengths[i] == length && colors[i] == color && backgrounds[i] == background) {
-				lastUsed[i] = frame;
+			if (k == key && t[at + 1] == tint && (int) (t[at + 2] >>> 32) == length) {
+				t[at + 2] = pair(length, frame);
 				return values[i];
 			}
 			i = (i + 1) & mask;
@@ -58,30 +69,31 @@ final class PreparedTextCache {
 	}
 
 	void put(long key, int length, int color, int background, Object value) {
-		if ((size + 1) * 4 > keys.length * 3 || bytes > MAX_BYTES) {
+		if ((size + 1) * 4 > values.length * 3 || bytes > MAX_BYTES) {
 			rebuild();
 		}
-		insert(key, length, color, background, value, frame);
+		insert(key, pair(color, background), pair(length, frame), value);
 	}
 
-	private void insert(long key, int length, int color, int background, Object value, int used) {
-		int mask = keys.length - 1;
+	/** {@code tint} is colour and background, {@code stamp} length and frame of last use. */
+	private void insert(long key, long tint, long stamp, Object value) {
+		long[] t = table;
+		int mask = values.length - 1;
 		int i = (int) (key ^ (key >>> 32)) & mask;
-		while (keys[i] != 0 && !(keys[i] == key && lengths[i] == length && colors[i] == color
-				&& backgrounds[i] == background)) {
+		int at = i * ENTRY;
+		while (t[at] != 0 && !(t[at] == key && t[at + 1] == tint && (t[at + 2] >>> 32) == (stamp >>> 32))) {
 			i = (i + 1) & mask;
+			at = i * ENTRY;
 		}
-		if (keys[i] == 0) {
+		if (t[at] == 0) {
 			size++;
 		} else if (values[i] instanceof TextGeometry old) {
 			bytes -= old.bytes;
 		}
-		keys[i] = key;
-		lengths[i] = length;
-		colors[i] = color;
-		backgrounds[i] = background;
+		t[at] = key;
+		t[at + 1] = tint;
+		t[at + 2] = stamp;
 		values[i] = value;
-		lastUsed[i] = used;
 		if (value instanceof TextGeometry g) {
 			bytes += g.bytes;
 		}
@@ -89,32 +101,28 @@ final class PreparedTextCache {
 
 	/** Drops stale entries, and grows the table if most entries are live. */
 	private void rebuild() {
-		long[] k = keys;
+		long[] t = table;
 		Object[] v = values;
-		int[] len = lengths, col = colors, bg = backgrounds, used = lastUsed;
 		int live = 0;
-		for (int i = 0; i < k.length; i++) {
-			if (k[i] != 0 && frame - used[i] < STALE_FRAMES) {
+		for (int i = 0; i < v.length; i++) {
+			if (t[i * ENTRY] != 0 && frame - (int) t[i * ENTRY + 2] < STALE_FRAMES) {
 				live++;
 			}
 		}
 		boolean tooBig = bytes > MAX_BYTES;
-		int cap = k.length;
+		int cap = v.length;
 		if (!tooBig && live * 2 > cap) {
 			cap *= 2;
 		}
-		keys = new long[cap];
+		table = new long[cap * ENTRY];
 		values = new Object[cap];
-		lengths = new int[cap];
-		colors = new int[cap];
-		backgrounds = new int[cap];
-		lastUsed = new int[cap];
 		size = 0;
 		bytes = 0;
 		int keepAge = tooBig ? STALE_FRAMES / 8 : STALE_FRAMES;
-		for (int i = 0; i < k.length; i++) {
-			if (k[i] != 0 && frame - used[i] < keepAge) {
-				insert(k[i], len[i], col[i], bg[i], v[i], used[i]);
+		for (int i = 0; i < v.length; i++) {
+			int at = i * ENTRY;
+			if (t[at] != 0 && frame - (int) t[at + 2] < keepAge) {
+				insert(t[at], t[at + 1], t[at + 2], v[i]);
 			}
 		}
 	}
@@ -132,8 +140,10 @@ final class PreparedTextCache {
 	}
 
 	void clear() {
-		java.util.Arrays.fill(keys, 0);
-		java.util.Arrays.fill(values, null);
+		if (size != 0) {
+			java.util.Arrays.fill(table, 0L);
+			java.util.Arrays.fill(values, null);
+		}
 		size = 0;
 		bytes = 0;
 	}

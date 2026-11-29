@@ -50,7 +50,8 @@ struct FontSet {
     providers: Vec<u32>,
     /// Code point page table: `cache[cp >> 8][cp & 255]`, see [`UNRESOLVED`].
     cache: Vec<Option<Box<[u32; 256]>>>,
-    /// Glyphs grouped by `ceil(advance)`, for `§k` (built on first use).
+    /// For `§k` (built on first use): the font's code points in order, grouped by the
+    /// `ceil(advance)` of their glyph, each already as the glyph a pick of it draws.
     by_width: Option<FxHashMap<i32, Vec<u32>>>,
 }
 
@@ -368,38 +369,47 @@ impl McText {
     fn random_glyph(&mut self, font: u32, width: i32) -> u32 {
         let font = if (font as usize) < self.fonts.len() { font as usize } else { 0 };
         if self.fonts[font].by_width.is_none() {
-            let mut seen = FxHashSet::default();
-            let mut cps = Vec::new();
-            for &p in &self.fonts[font].providers {
-                for &cp in self.providers[p as usize].map.keys() {
-                    if seen.insert(cp) {
-                        cps.push(cp);
-                    }
-                }
-            }
-            cps.sort_unstable();
-            let mut map: FxHashMap<i32, Vec<u32>> = FxHashMap::default();
-            for cp in cps {
-                let g = self.resolve(font as u32, cp);
-                if g == DELEGATE || g == MISSING {
-                    continue;
-                }
-                map.entry(mth_ceil(self.glyphs[g as usize].advance_for(false)))
-                    .or_default()
-                    .push(cp);
-            }
-            self.fonts[font].by_width = Some(map);
+            self.group_by_width(font);
         }
         // xorshift64*
         self.rng ^= self.rng >> 12;
         self.rng ^= self.rng << 25;
         self.rng ^= self.rng >> 27;
         let r = self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        let pick = match self.fonts[font].by_width.as_ref().and_then(|m| m.get(&width)) {
+        match self.fonts[font].by_width.as_ref().and_then(|m| m.get(&width)) {
             Some(list) if !list.is_empty() => list[(r >> 33) as usize % list.len()],
-            _ => return MISSING,
-        };
-        self.resolve_non_fishy(font, pick)
+            _ => MISSING,
+        }
+    }
+
+    /// Builds the `by_width` table of `font`. Obfuscated text is prepared again on every frame,
+    /// so what a pick draws (`getGlyph(cp).nonFishy()`) is settled here once instead of with a
+    /// walk over the providers per glyph per frame.
+    #[cold]
+    fn group_by_width(&mut self, font: usize) {
+        let mut seen = FxHashSet::default();
+        let mut cps = Vec::new();
+        for &p in &self.fonts[font].providers {
+            for &cp in self.providers[p as usize].map.keys() {
+                if seen.insert(cp) {
+                    cps.push(cp);
+                }
+            }
+        }
+        cps.sort_unstable();
+        let mut map: FxHashMap<i32, Vec<u32>> = FxHashMap::default();
+        for cp in cps {
+            let g = self.resolve(font as u32, cp);
+            if g == DELEGATE || g == MISSING {
+                continue;
+            }
+            let def = self.glyphs[g as usize];
+            // `g` is the first glyph any provider has for `cp`, so it is also the first one
+            // without a fishy advance unless its own advance is fishy.
+            let drawn = if def.is_fishy() { self.resolve_non_fishy(font, cp) } else { g };
+            map.entry(mth_ceil(def.advance_for(false))).or_default().push(drawn);
+        }
+        self.fonts[font].by_width = Some(map);
     }
 
     /// The glyph's atlas page and UVs, placing it on first use. `None` when the atlas is full, or

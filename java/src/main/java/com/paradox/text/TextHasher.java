@@ -35,6 +35,15 @@ final class TextHasher implements FormattedCharSink {
 	private Style lastStyle;
 	private long styleMix;
 
+	/**
+	 * The style mixed last, across strings, with its results. A {@code Style} never changes, and
+	 * most strings are drawn in the same style object as the one before ({@code Style.EMPTY} for
+	 * every plain string), so their first glyph finds the work done.
+	 */
+	private Style mixedStyle;
+	private long mixedMix;
+	private boolean mixedObfuscated;
+
 	void reset() {
 		hash = 0x84222325CBF29CE4L;
 		length = 0;
@@ -63,29 +72,40 @@ final class TextHasher implements FormattedCharSink {
 
 	private boolean mixStyle(Style style) {
 		lastStyle = style;
-		FontDescription font = style.getFont();
-		int fontHash;
-		if (font instanceof FontDescription.Resource res) {
-			fontHash = res.id().hashCode();
-		} else if (font == null) {
-			fontHash = 0;
+		if (style == mixedStyle) {
+			styleMix = mixedMix;
+			if (mixedObfuscated) {
+				obfuscated = true;
+			}
 		} else {
-			vanilla = true;
-			return false;
+			FontDescription font = style.getFont();
+			int fontHash;
+			if (font instanceof FontDescription.Resource res) {
+				fontHash = res.id().hashCode();
+			} else if (font == null) {
+				fontHash = 0;
+			} else {
+				vanilla = true;
+				return false;
+			}
+			boolean obf = style.isObfuscated();
+			if (obf) {
+				obfuscated = true;
+			}
+			TextColor tc = style.getColor();
+			Integer sc = style.getShadowColor();
+			int flags = (style.isBold() ? 1 : 0) | (style.isItalic() ? 2 : 0) | (style.isUnderlined() ? 4 : 0)
+					| (style.isStrikethrough() ? 8 : 0) | (obf ? 16 : 0)
+					| (tc != null ? 32 : 0) | (sc != null ? 64 : 0);
+			long m = fontHash;
+			m = m * 0x100000001B3L + (tc != null ? tc.getValue() : 0);
+			m = m * 0x100000001B3L + (sc != null ? sc : 0);
+			m = (m * 0x100000001B3L + flags) * PRIME;
+			styleMix = (m ^ (m >>> 29)) << 32;
+			mixedStyle = style;
+			mixedMix = styleMix;
+			mixedObfuscated = obf;
 		}
-		if (style.isObfuscated()) {
-			obfuscated = true;
-		}
-		TextColor tc = style.getColor();
-		Integer sc = style.getShadowColor();
-		int flags = (style.isBold() ? 1 : 0) | (style.isItalic() ? 2 : 0) | (style.isUnderlined() ? 4 : 0)
-				| (style.isStrikethrough() ? 8 : 0) | (style.isObfuscated() ? 16 : 0)
-				| (tc != null ? 32 : 0) | (sc != null ? 64 : 0);
-		long m = fontHash;
-		m = m * 0x100000001B3L + (tc != null ? tc.getValue() : 0);
-		m = m * 0x100000001B3L + (sc != null ? sc : 0);
-		m = (m * 0x100000001B3L + flags) * PRIME;
-		styleMix = (m ^ (m >>> 29)) << 32;
 		if (styleCount == styles.length) {
 			styles = Arrays.copyOf(styles, styles.length * 2);
 		}

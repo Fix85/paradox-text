@@ -9,6 +9,8 @@ import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
@@ -43,10 +45,19 @@ public final class ParadoxTextEngine {
 	private final ParadoxTextAtlas atlas = new ParadoxTextAtlas();
 	private final PreparedTextCache cache = new PreparedTextCache();
 	private final Map<Identifier, Integer> fontIds = new HashMap<>();
+	/** The font asked for last and its id: the styles of a string mostly share one font object. */
+	private @Nullable Identifier lastFont;
+	private int lastFontId;
 	private TextEncoder encoder;
 	private final TextHasher hasher = new TextHasher();
 	private final TextMeasureCache measures = new TextMeasureCache();
 	private ByteBuffer out;
+	/** Address of {@link #out} and views of all of it, renewed with the buffer. */
+	private long outAddress;
+	private IntBuffer outInts;
+	private FloatBuffer outFloats;
+	/** Cleared when the native library turns out to predate {@link ParadoxTextNative#prepareAt}. */
+	private boolean prepareAt = true;
 
 	/** Per-string timing for the comparison report ({@code -Dparadox.text.stats=true}); off in play. */
 	public static boolean timing = Boolean.getBoolean("paradox.text.stats");
@@ -90,7 +101,14 @@ public final class ParadoxTextEngine {
 			return;
 		}
 		encoder = new TextEncoder(this);
-		out = MemoryUtil.memAlloc(64 * 1024).order(ByteOrder.LITTLE_ENDIAN);
+		allocateOut(64 * 1024);
+	}
+
+	private void allocateOut(int bytes) {
+		out = MemoryUtil.memAlloc(bytes).order(ByteOrder.LITTLE_ENDIAN);
+		outAddress = MemoryUtil.memAddress(out);
+		outInts = out.asIntBuffer();
+		outFloats = out.asFloatBuffer();
 	}
 
 	long handle() {
@@ -101,18 +119,26 @@ public final class ParadoxTextEngine {
 	/** Called by {@link ParadoxFontSync} around a reload. */
 	void onReload(boolean ok) {
 		fontIds.clear();
+		lastFont = null;
 		cache.clear();
 		measures.clear();
 		fontsReady = ok;
 	}
 
 	int fontId(Identifier id) {
-		Integer cached = fontIds.get(id);
-		if (cached != null) {
-			return cached;
+		if (id == lastFont) {
+			return lastFontId;
 		}
-		int v = ParadoxTextNative.fontId(handle, id.toString().getBytes(StandardCharsets.UTF_8));
-		fontIds.put(id, v);
+		Integer cached = fontIds.get(id);
+		int v;
+		if (cached != null) {
+			v = cached;
+		} else {
+			v = ParadoxTextNative.fontId(handle, id.toString().getBytes(StandardCharsets.UTF_8));
+			fontIds.put(id, v);
+		}
+		lastFont = id;
+		lastFontId = v;
 		return v;
 	}
 
@@ -182,14 +208,13 @@ public final class ParadoxTextEngine {
 		int inLength = enc.encode(h, color, dropShadow, background);
 		int written;
 		while (true) {
-			out.clear();
-			written = ParadoxTextNative.prepare(handle, enc.buf, inLength, out);
+			written = prepareNative(enc, inLength);
 			if (written >= 0 || written == -1 || written == -2) {
 				break;
 			}
-			int needed = -written;
+			int grown = Math.max(-written, out.capacity() * 2);
 			MemoryUtil.memFree(out);
-			out = MemoryUtil.memAlloc(Math.max(needed, out.capacity() * 2)).order(ByteOrder.LITTLE_ENDIAN);
+			allocateOut(grown);
 		}
 		statNative++;
 		if (written < 0) {
@@ -205,11 +230,24 @@ public final class ParadoxTextEngine {
 			atlas.sync(handle);
 		}
 		cache.observeEpoch(TextGeometry.epochOf(out));
-		TextGeometry geometry = TextGeometry.read(out);
+		TextGeometry geometry = TextGeometry.read(outInts, outFloats);
 		if (key != 0 && !geometry.volatileText) {
 			cache.put(key, h.length, color, background, geometry);
 		}
 		return new ParadoxPreparedText(geometry, atlas, x, y);
+	}
+
+	/** The native call for the encoded string, on buffer addresses when the library takes them. */
+	private int prepareNative(TextEncoder enc, int inLength) {
+		if (prepareAt) {
+			try {
+				return ParadoxTextNative.prepareAt(handle, enc.address, inLength, outAddress, out.capacity());
+			} catch (UnsatisfiedLinkError e) {
+				// A library of an earlier patch release: it has the entry point that takes the buffers.
+				prepareAt = false;
+			}
+		}
+		return ParadoxTextNative.prepare(handle, enc.buf, inLength, out);
 	}
 
 	/**

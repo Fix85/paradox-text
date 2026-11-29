@@ -94,7 +94,7 @@ extern crate paradox_text_jni as _;
 
 The `Java_com_paradox_text_ParadoxTextNative_*` symbols are then exported from your `cdylib` next
 to your own, and `loadNatives` only needs to answer whether your library is loaded. Check with
-`nm -D --defined-only lib<yours>.so | grep -c Java_com_paradox_text` (18 symbols in 0.3).
+`nm -D --defined-only lib<yours>.so | grep -c Java_com_paradox_text` (18 symbols in 0.3.0, 19 since `prepareAt`).
 
 **No library of your own.** Build `libparadox_text` for each platform you ship and load it:
 

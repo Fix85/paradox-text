@@ -263,7 +263,14 @@ impl McText {
         out.clear();
         let mut effects = std::mem::take(&mut self.scratch_effects);
         effects.clear();
-        out.quads.reserve(glyphs.len() * 2 + 1);
+        // A glyph is a quad, one more for its shadow, and both again when bold: room for the most
+        // any style of this string can ask for, so no push in the loop below grows the vector.
+        let mut per_glyph = 1usize;
+        for s in styles {
+            let passes = (1 + usize::from(s.shadow != 0)) * (1 + usize::from(s.flags & BOLD != 0));
+            per_glyph = per_glyph.max(passes);
+        }
+        out.quads.reserve(glyphs.len() * per_glyph + 1);
 
         let has_bg = background >> 24 != 0;
         let mut size = Bounds::empty();
@@ -279,11 +286,19 @@ impl McText {
         }
 
         let mut outcome = Outcome::Ready;
+        // Glyphs come in runs of one style: the table is read when the index changes, not per
+        // glyph. No index equals the initial value, so the first glyph always reads it.
+        let mut style_at = u64::MAX;
+        let mut st = StyleRef::default();
         for g in glyphs {
-            let Some(st) = styles.get(g.style as usize).copied() else {
-                outcome = Outcome::Vanilla;
-                break;
-            };
+            if u64::from(g.style) != style_at {
+                let Some(&s) = styles.get(g.style as usize) else {
+                    outcome = Outcome::Vanilla;
+                    break;
+                };
+                st = s;
+                style_at = u64::from(g.style);
+            }
             let mut gi = self.resolve(st.font, g.codepoint);
             if st.flags & OBFUSCATED != 0 && g.codepoint != u32::from(b' ') {
                 if gi == DELEGATE {
@@ -379,6 +394,7 @@ impl McText {
                     if has_bg {
                         out.quads[0] = effect_quad(bg.l, bg.t, bg.r, bg.b, 0.0, -0.01, background, page, uv);
                     }
+                    out.quads.reserve(effects.len() * 2);
                     for e in &effects {
                         let mut z = 0.01f32;
                         if e.shadow != 0 {
@@ -397,14 +413,13 @@ impl McText {
             return outcome;
         }
 
-        for (i, q) in out.quads.iter().enumerate() {
-            match out.runs.last_mut() {
-                Some(run) if run.page == q.page => run.end = i as u32 + 1,
-                _ => out.runs.push(Run {
-                    page: q.page,
-                    end: i as u32 + 1,
-                }),
-            }
+        let mut end = 0usize;
+        for run in out.quads.chunk_by(|a, b| a.page == b.page) {
+            end += run.len();
+            out.runs.push(Run {
+                page: run[0].page,
+                end: end as u32,
+            });
         }
         out.bounds = (size.l < size.r && size.t < size.b).then_some([size.l, size.t, size.r, size.b]);
         Outcome::Ready
@@ -468,31 +483,27 @@ pub mod wire {
         let n_glyphs = u32_at(bytes, 0) as usize;
         let n_styles = u32_at(bytes, 4) as usize;
         let background = u32_at(bytes, 8);
-        let need = IN_HEADER
-            .checked_add(n_styles.checked_mul(IN_STYLE)?)?
-            .checked_add(n_glyphs.checked_mul(IN_GLYPH)?)?;
+        let styles_at = IN_HEADER.checked_add(n_glyphs.checked_mul(IN_GLYPH)?)?;
+        let need = styles_at.checked_add(n_styles.checked_mul(IN_STYLE)?)?;
         if bytes.len() < need {
             return None;
         }
-        let mut o = IN_HEADER;
-        for _ in 0..n_glyphs {
-            let cp = u32_at(bytes, o);
-            glyphs.push(GlyphRef {
+        // Whole records of a known size: each vector is sized once and filled without a bounds
+        // check per byte.
+        glyphs.extend(bytes[IN_HEADER..styles_at].chunks_exact(IN_GLYPH).map(|g| {
+            let cp = u32_at(g, 0);
+            GlyphRef {
                 codepoint: cp & 0x7FFF_FFFF,
-                style: u32_at(bytes, o + 4),
+                style: u32_at(g, 4),
                 first: cp >> 31 != 0,
-            });
-            o += IN_GLYPH;
-        }
-        for _ in 0..n_styles {
-            styles.push(StyleRef {
-                font: u32_at(bytes, o),
-                color: u32_at(bytes, o + 4),
-                shadow: u32_at(bytes, o + 8),
-                flags: u32_at(bytes, o + 12),
-            });
-            o += IN_STYLE;
-        }
+            }
+        }));
+        styles.extend(bytes[styles_at..need].chunks_exact(IN_STYLE).map(|s| StyleRef {
+            font: u32_at(s, 0),
+            color: u32_at(s, 4),
+            shadow: u32_at(s, 8),
+            flags: u32_at(s, 12),
+        }));
         Some(background)
     }
 
@@ -508,39 +519,42 @@ pub mod wire {
         if out.len() < need {
             return Err(need);
         }
-        let mut o = 0usize;
-        let mut put = |v: u32, o: &mut usize| {
-            out[*o..*o + 4].copy_from_slice(&v.to_le_bytes());
-            *o += 4;
-        };
-        put(p.quads.len() as u32, &mut o);
-        put(p.runs.len() as u32, &mut o);
-        put(epoch as u32, &mut o);
-        put((epoch >> 32) as u32, &mut o);
         let b = p.bounds.unwrap_or([0.0; 4]);
-        for v in b {
-            put(v.to_bits(), &mut o);
+        let flags = u32::from(p.volatile) | if p.bounds.is_some() { 2 } else { 0 } | if uploads { 4 } else { 0 };
+        let header: [u32; OUT_HEADER / 4] = [
+            p.quads.len() as u32,
+            p.runs.len() as u32,
+            epoch as u32,
+            (epoch >> 32) as u32,
+            b[0].to_bits(),
+            b[1].to_bits(),
+            b[2].to_bits(),
+            b[3].to_bits(),
+            flags,
+            0,
+        ];
+        // The four blocks are split off once, so the loops below write records of a known size.
+        let (head, rest) = out[..need].split_at_mut(OUT_HEADER);
+        for (dst, v) in head.chunks_exact_mut(4).zip(header) {
+            dst.copy_from_slice(&v.to_le_bytes());
         }
-        put(u32::from(p.volatile) | if p.bounds.is_some() { 2 } else { 0 } | if uploads { 4 } else { 0 }, &mut o);
-        put(0, &mut o);
-        for r in &p.runs {
-            put(u32::from(r.page), &mut o);
-            put(r.end, &mut o);
+        let (runs, rest) = rest.split_at_mut(p.runs.len() * OUT_RUN);
+        for (dst, r) in runs.chunks_exact_mut(OUT_RUN).zip(&p.runs) {
+            dst[..4].copy_from_slice(&u32::from(r.page).to_le_bytes());
+            dst[4..].copy_from_slice(&r.end.to_le_bytes());
         }
-        for (dst, q) in out[o..o + p.quads.len() * 44].chunks_exact_mut(44).zip(&p.quads) {
+        // One pass over the quads fills both of their blocks.
+        let (floats, ints) = rest.split_at_mut(p.quads.len() * OUT_QUAD_FLOATS * 4);
+        let records = floats.chunks_exact_mut(OUT_QUAD_FLOATS * 4).zip(ints.chunks_exact_mut(OUT_QUAD_INTS * 4));
+        for ((f, i), q) in records.zip(&p.quads) {
             let v = [q.a[0], q.a[1], q.a[2], q.a[3], q.a[4], q.a[5], q.uv[0], q.uv[1], q.uv[2], q.uv[3], q.z];
-            for (d, x) in dst.chunks_exact_mut(4).zip(v) {
-                d.copy_from_slice(&x.to_le_bytes());
+            for (dst, x) in f.chunks_exact_mut(4).zip(v) {
+                dst.copy_from_slice(&x.to_le_bytes());
             }
+            i[..4].copy_from_slice(&q.color.to_le_bytes());
+            i[4..].copy_from_slice(&q.flags.to_le_bytes());
         }
-        o += p.quads.len() * 44;
-        for (dst, q) in out[o..o + p.quads.len() * 8].chunks_exact_mut(8).zip(&p.quads) {
-            dst[..4].copy_from_slice(&q.color.to_le_bytes());
-            dst[4..].copy_from_slice(&q.flags.to_le_bytes());
-        }
-        o += p.quads.len() * 8;
-        debug_assert_eq!(o, need);
-        Ok(o)
+        Ok(need)
     }
 
     /// Encodes an input buffer (used by tests and benchmarks; the game builds it in Java).

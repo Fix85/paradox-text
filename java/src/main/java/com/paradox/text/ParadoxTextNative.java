@@ -90,6 +90,17 @@ public final class ParadoxTextNative {
 	 */
 	public static native int prepare(long handle, ByteBuffer in, int inLength, ByteBuffer out);
 
+	/**
+	 * {@link #prepare} on the memory of the two direct buffers: {@code inLength} readable bytes at
+	 * address {@code in}, {@code outCapacity} writable bytes at address {@code out}. Same answers.
+	 * The native side then asks the JVM nothing about the buffers, which costs several JNI round
+	 * trips per buffer on every string. Both addresses must stay valid and distinct for the call.
+	 *
+	 * <p>The 0.3.0 library does not have it: {@link ParadoxTextEngine} falls back to
+	 * {@link #prepare} on the first {@link UnsatisfiedLinkError}.
+	 */
+	public static native int prepareAt(long handle, long in, int inLength, long out, int outCapacity);
+
 	/** Drains queued glyph pixels; see {@link ParadoxTextAtlas#sync}. */
 	public static native int takeUploads(long handle, ByteBuffer header, ByteBuffer pixels);
 

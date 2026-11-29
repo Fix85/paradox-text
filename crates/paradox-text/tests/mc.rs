@@ -11,7 +11,7 @@ use paradox_text::mc::prepare::wire;
 use paradox_text::mc::provider::{decode_png, unihex_blank, unihex_rgba};
 use paradox_text::mc::{
     BOLD, GlyphRef, ITALIC, McText, OBFUSCATED, Outcome, PAGE_SIDE, PackSet, Prepared, Q_EFFECT,
-    Q_EXTRA, Q_ITALIC, STRIKETHROUGH, StyleRef, UNDERLINE,
+    Q_EXTRA, Q_ITALIC, Run, STRIKETHROUGH, StyleRef, UNDERLINE,
 };
 
 const WHITE: u32 = 0xFFFF_FFFF;
@@ -590,4 +590,284 @@ fn a_cell_no_atlas_page_can_hold_goes_back_to_vanilla_untouched() {
     assert_eq!(mc.stats().pages, 0);
     // The atlas is not full, only too small for this glyph: nothing is cleared for it.
     assert_eq!(mc.begin_frame(), epoch);
+}
+
+/// The output buffer as `wire` documents it, written one field after another.
+fn wire_bytes(p: &Prepared, epoch: u64, flags: u32) -> Vec<u8> {
+    fn put(v: &mut Vec<u8>, x: u32) {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    let mut v = Vec::new();
+    put(&mut v, p.quads.len() as u32);
+    put(&mut v, p.runs.len() as u32);
+    put(&mut v, epoch as u32);
+    put(&mut v, (epoch >> 32) as u32);
+    for b in p.bounds.unwrap_or([0.0; 4]) {
+        put(&mut v, b.to_bits());
+    }
+    put(&mut v, flags);
+    put(&mut v, 0);
+    for r in &p.runs {
+        put(&mut v, u32::from(r.page));
+        put(&mut v, r.end);
+    }
+    for q in &p.quads {
+        for f in [q.a[0], q.a[1], q.a[2], q.a[3], q.a[4], q.a[5], q.uv[0], q.uv[1], q.uv[2], q.uv[3], q.z] {
+            put(&mut v, f.to_bits());
+        }
+    }
+    for q in &p.quads {
+        put(&mut v, q.color);
+        put(&mut v, q.flags);
+    }
+    v
+}
+
+#[test]
+fn the_output_buffer_is_laid_out_as_the_host_reads_it() {
+    let pack = Pack::new("layout");
+    letters_font(&pack);
+    let mut mc = engine(&[&pack]);
+    let f = mc.font_id("t:main");
+    // Every kind of quad: background, shadows, bold passes, an italic glyph, underlines.
+    let styles = [style(f, WHITE, WHITE_SHADOW, BOLD | UNDERLINE), style(f, 0xFFFF_5555, 0, ITALIC)];
+    let mut gl = glyphs("Ai A");
+    gl[1].style = 1;
+    let mut out = Prepared::default();
+    assert_eq!(mc.prepare(&styles, &gl, 0x4000_0000, &mut out), Outcome::Ready);
+    assert!(out.quads.len() > 8 && out.bounds.is_some());
+
+    let epoch = 0x0123_4567_89AB_CDEFu64;
+    let need = wire::encoded_len(&out);
+    // In a buffer with room to spare, the bytes after the string stay as they were.
+    let mut buf = vec![0xA5u8; need + 16];
+    assert_eq!(wire::encode(&out, epoch, true, &mut buf), Ok(need));
+    assert_eq!(buf[..need], wire_bytes(&out, epoch, 2 | 4)[..]);
+    assert!(buf[need..].iter().all(|&b| b == 0xA5));
+    // One byte short: the size to come back with, and nothing written.
+    let mut short = vec![0xA5u8; need - 1];
+    assert_eq!(wire::encode(&out, epoch, true, &mut short), Err(need));
+    assert!(short.iter().all(|&b| b == 0xA5));
+
+    // A string without quads is the header alone; flag 1 marks text that changes every frame.
+    let empty = Prepared { volatile: true, ..Prepared::default() };
+    let mut head = [0xA5u8; wire::OUT_HEADER];
+    assert_eq!(wire::encode(&empty, 7, false, &mut head), Ok(wire::OUT_HEADER));
+    assert_eq!(head[..], wire_bytes(&empty, 7, 1)[..]);
+}
+
+#[test]
+fn a_malformed_input_buffer_is_refused_and_leaves_nothing_behind() {
+    let styles = [style(3, WHITE, WHITE_SHADOW, BOLD), style(0, 1, 2, UNDERLINE)];
+    let mut gl = glyphs("Ai");
+    gl[0].codepoint = 0x10_FFFF;
+    gl[1].style = 1;
+    let input = wire::encode_input(&styles, &gl, 0x8011_2233);
+    assert_eq!(input.len(), wire::IN_HEADER + 2 * wire::IN_GLYPH + 2 * wire::IN_STYLE);
+    // The index-0 mark shares the code point's word: bit 31.
+    assert_eq!(input[wire::IN_HEADER..wire::IN_HEADER + 4], 0x8010_FFFFu32.to_le_bytes());
+
+    // Bytes after the declared records are not part of the string, and what the vectors held
+    // before is gone.
+    let (mut s, mut g) = (vec![styles[0]; 5], vec![gl[0]; 5]);
+    let mut long = input.clone();
+    long.extend_from_slice(&[0xFF; 7]);
+    assert_eq!(wire::decode(&long, &mut s, &mut g), Some(0x8011_2233));
+    assert_eq!((s.as_slice(), g.as_slice()), (&styles[..], &gl[..]));
+
+    // Every shorter buffer is refused, and the previous string does not survive it.
+    for len in 0..input.len() {
+        assert_eq!(wire::decode(&input[..len], &mut s, &mut g), None, "{len} bytes");
+        assert!(s.is_empty() && g.is_empty(), "{len} bytes");
+    }
+    // So are counts the buffer does not hold, up to ones whose size overflows.
+    for (n_glyphs, n_styles) in [(3u32, 2u32), (2, 3), (u32::MAX, 0), (0, u32::MAX), (u32::MAX, u32::MAX)] {
+        let mut bad = input.clone();
+        bad[0..4].copy_from_slice(&n_glyphs.to_le_bytes());
+        bad[4..8].copy_from_slice(&n_styles.to_le_bytes());
+        assert_eq!(wire::decode(&bad, &mut s, &mut g), None, "{n_glyphs} glyphs, {n_styles} styles");
+        assert!(s.is_empty() && g.is_empty());
+    }
+
+    // No glyphs and no styles is a string too: the empty one.
+    let none = wire::encode_input(&[], &[], 0);
+    assert_eq!(none.len(), wire::IN_HEADER);
+    assert_eq!(wire::decode(&none, &mut s, &mut g), Some(0));
+    assert!(s.is_empty() && g.is_empty());
+}
+
+#[test]
+fn a_style_index_outside_the_table_goes_back_to_vanilla() {
+    let pack = Pack::new("nostyle");
+    letters_font(&pack);
+    let mut mc = engine(&[&pack]);
+    let f = mc.font_id("t:main");
+    let st = [style(f, WHITE, 0, 0)];
+    let mut out = Prepared::default();
+    for bad in [1, 2, u32::MAX] {
+        // On the first glyph, and after glyphs that were fine.
+        for at in [0usize, 2] {
+            let mut gl = glyphs("AiA");
+            gl[at].style = bad;
+            assert_eq!(mc.prepare(&st, &gl, 0x8000_0000, &mut out), Outcome::Vanilla, "style {bad} at {at}");
+            assert!(out.quads.is_empty() && out.runs.is_empty() && out.bounds.is_none());
+        }
+    }
+    // Without a style table only the empty string can be drawn.
+    assert_eq!(mc.prepare(&[], &glyphs("A"), 0, &mut out), Outcome::Vanilla);
+    assert_eq!(mc.prepare(&[], &[], 0, &mut out), Outcome::Ready);
+    assert!(out.quads.is_empty() && out.runs.is_empty() && out.bounds.is_none());
+    let stats = mc.stats();
+    assert_eq!((stats.prepared, stats.delegated), (1, 7));
+}
+
+#[test]
+fn every_glyph_is_drawn_with_its_own_style_however_they_alternate() {
+    let pack = Pack::new("styles");
+    letters_font(&pack);
+    let mut mc = engine(&[&pack]);
+    let f = mc.font_id("t:main");
+    let st = [style(f, WHITE, 0, 0), style(f, 0xFFFF_5555, 0, ITALIC), style(f, WHITE, 0, 0)];
+    // Back and forth between entries, runs of one entry, and two entries with the same content.
+    let order = [0u32, 1, 0, 1, 1, 2, 0];
+    let gl: Vec<GlyphRef> = order
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| GlyphRef { codepoint: 'A' as u32, style: s, first: i == 0 })
+        .collect();
+    let mut out = Prepared::default();
+    assert_eq!(mc.prepare(&st, &gl, 0, &mut out), Outcome::Ready);
+    assert_eq!(out.quads.len(), order.len());
+    for (i, (q, &s)) in out.quads.iter().zip(&order).enumerate() {
+        let want = st[s as usize];
+        assert_eq!(q.color, want.color, "glyph {i}");
+        assert_eq!(q.flags & Q_ITALIC != 0, want.flags & ITALIC != 0, "glyph {i}");
+        assert_eq!(q.a[0], 6.0 * i as f32, "glyph {i}");
+    }
+}
+
+#[test]
+fn a_bold_shadowed_glyph_is_four_quads_in_vanillas_order() {
+    let pack = Pack::new("boldshadow");
+    letters_font(&pack);
+    let mut mc = engine(&[&pack]);
+    let f = mc.font_id("t:main");
+    let p = prepare(&mut mc, f, "Ai", style(0, WHITE, WHITE_SHADOW, BOLD));
+    // renderChar: the shadow, the shadow moved by the bold offset, the glyph, the glyph moved.
+    assert_eq!(p.quads.len(), 8);
+    let colors: Vec<u32> = p.quads.iter().map(|q| q.color).collect();
+    assert_eq!(colors, [WHITE_SHADOW, WHITE_SHADOW, WHITE, WHITE].repeat(2));
+    let zs: Vec<f32> = p.quads[..4].iter().map(|q| q.z).collect();
+    assert_eq!(zs, vec![0.0, 0.001, 0.03, 0.03f32 + 0.001]);
+    // 'A' at the pen 0, 'i' after its bold advance of 6 + 1; shadows one unit right and down.
+    let xs: Vec<f32> = p.quads.iter().map(|q| q.a[0]).collect();
+    assert_eq!(xs, vec![1.0, 2.0, 0.0, 1.0, 8.0, 9.0, 7.0, 8.0]);
+    let ys: Vec<f32> = p.quads.iter().map(|q| q.a[1]).collect();
+    assert_eq!(ys, [1.0f32, 1.0, 0.0, 0.0].repeat(2));
+    assert!(p.quads.iter().all(|q| q.flags == Q_EXTRA));
+    assert_eq!(p.runs, vec![Run { page: p.quads[0].page, end: 8 }]);
+    // Bounds: a tenth around the bold glyph, the shadow offset on the right and bottom.
+    assert_eq!(p.bounds, Some([-0.1, -0.1, 16.0 + 0.1, 9.0 + 0.1]));
+}
+
+#[test]
+fn an_obfuscated_pick_is_the_first_glyph_without_a_fishy_advance() {
+    let ttf = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fonts/boxes.ttf")).unwrap();
+    let pack = Pack::new("fishy");
+    letters(&pack);
+    pack.file("t/font/sans.ttf", &ttf);
+    // In each font 'A' first comes from a space provider with an advance over 32, a fishy one:
+    // that is the glyph plain text gets, and never the one a `§k` pick draws.
+    pack.font("t:next", serde_json::json!([
+        { "type": "space", "advances": { "A": 40 } },
+        { "type": "bitmap", "file": "t:font/letters.png", "ascent": 7, "chars": ["Ai"] }
+    ]));
+    pack.font("t:only", serde_json::json!([
+        { "type": "space", "advances": { "A": 40 } }
+    ]));
+    pack.font("t:ttf", serde_json::json!([
+        { "type": "space", "advances": { "A": 40 } },
+        { "type": "ttf", "file": "t:sans.ttf" }
+    ]));
+    let mut mc = engine(&[&pack]);
+    let mut out = Prepared::default();
+
+    // The next provider's 'A' is the only glyph of that width: every pick draws it, on every
+    // frame, and the pen moves by its advance.
+    let f = mc.font_id("t:next");
+    assert_eq!(mc.width(f, "A", false), Some(40.0));
+    let st = [style(f, WHITE, 0, OBFUSCATED)];
+    for frame in 0..4 {
+        assert_eq!(mc.prepare(&st, &glyphs("AA"), 0, &mut out), Outcome::Ready, "frame {frame}");
+        assert!(out.volatile);
+        let xs: Vec<f32> = out.quads.iter().map(|q| q.a[0]).collect();
+        assert_eq!(xs, vec![0.0, 6.0], "frame {frame}");
+    }
+
+    // No provider has it without a fishy advance: the missing glyph's box.
+    let f = mc.font_id("t:only");
+    let st = [style(f, WHITE, 0, OBFUSCATED)];
+    assert_eq!(mc.prepare(&st, &glyphs("A"), 0, &mut out), Outcome::Ready);
+    assert_eq!(out.quads.len(), 1);
+    assert_eq!(out.quads[0].a, [0.0, 0.0, 0.0, 5.0, 0.0, 8.0]);
+
+    // The next provider is one only vanilla draws: the plain string is ours, the obfuscated one
+    // is not.
+    let f = mc.font_id("t:ttf");
+    assert_eq!(mc.prepare(&[style(f, WHITE, 0, 0)], &glyphs("A"), 0, &mut out), Outcome::Ready);
+    assert!(out.quads.is_empty() && !out.volatile);
+    assert_eq!(mc.prepare(&[style(f, WHITE, 0, OBFUSCATED)], &glyphs("A"), 0, &mut out), Outcome::Vanilla);
+}
+
+#[test]
+fn quads_are_grouped_into_runs_wherever_the_page_changes() {
+    let pack = Pack::new("pages");
+    // Two cells of 600 x 600: over half a page each way, so each takes a page of its own.
+    pack.png("t/textures/font/wide.png", 1200, 600, |_, _| [255, 255, 255, 255]);
+    pack.font("t:main", serde_json::json!([
+        { "type": "bitmap", "file": "t:font/wide.png", "height": 8, "ascent": 7, "chars": ["AB"] }
+    ]));
+    let mut mc = engine(&[&pack]);
+    let f = mc.font_id("t:main");
+    let st = [style(f, WHITE, 0, UNDERLINE)];
+    let mut out = Prepared::default();
+    assert_eq!(mc.prepare(&st, &glyphs("ABBA"), 0x8000_0000, &mut out), Outcome::Ready);
+    // The background, four glyphs, four underlines.
+    assert_eq!(out.quads.len(), 9);
+    let pages: Vec<u16> = out.quads.iter().map(|q| q.page).collect();
+    assert_ne!(pages[1], pages[2], "the two cells are on different pages");
+    assert_eq!((pages[4], pages[3]), (pages[1], pages[2]));
+    // A run ends where the next quad is on another page, and the last one with the string.
+    let mut want = Vec::new();
+    for (i, &page) in pages.iter().enumerate() {
+        if i + 1 == pages.len() || pages[i + 1] != page {
+            want.push(Run { page, end: i as u32 + 1 });
+        }
+    }
+    assert!(want.len() >= 3, "{want:?}");
+    assert_eq!(out.runs, want);
+
+    // The runs cross the boundary as they are.
+    let mut buf = vec![0u8; wire::encoded_len(&out)];
+    assert_eq!(wire::encode(&out, mc.epoch(), false, &mut buf), Ok(buf.len()));
+    assert_eq!(buf, wire_bytes(&out, mc.epoch(), 2));
+}
+
+#[test]
+fn a_reused_output_holds_only_the_last_string() {
+    let pack = Pack::new("reuse");
+    letters_font(&pack);
+    let mut mc = engine(&[&pack]);
+    let f = mc.font_id("t:main");
+    let long = [style(f, WHITE, WHITE_SHADOW, BOLD | UNDERLINE | STRIKETHROUGH)];
+    let short = [style(f, WHITE, 0, 0)];
+    let mut reused = Prepared::default();
+    assert_eq!(mc.prepare(&long, &glyphs("AiAiAiAi"), 0x8000_0000, &mut reused), Outcome::Ready);
+    // Eight glyphs of four quads, sixteen effects with their shadows, the background.
+    assert_eq!(reused.quads.len(), 8 * 4 + 16 * 2 + 1);
+    assert_eq!(mc.prepare(&short, &glyphs("i"), 0, &mut reused), Outcome::Ready);
+    let mut fresh = Prepared::default();
+    assert_eq!(mc.prepare(&short, &glyphs("i"), 0, &mut fresh), Outcome::Ready);
+    assert_eq!((&reused.quads, &reused.runs, reused.bounds), (&fresh.quads, &fresh.runs, fresh.bounds));
+    assert_eq!(reused.quads.len(), 1);
 }

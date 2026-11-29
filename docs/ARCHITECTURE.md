@@ -82,9 +82,12 @@ and its mixins `java/src/main/java/com/paradox/mixin/text/`.
 ## The native boundary
 
 Strings cross JNI as one direct `ByteBuffer` of code points and resolved styles and come back as
-one buffer of quads (layouts in `crates/paradox-text/src/mc/prepare.rs`, module `wire`). The
-native side reports its version (`nativeVersion`); Java refuses a library whose major or minor
-differs from its own and leaves text to vanilla instead of reading a layout it does not know.
+one buffer of quads (layouts in `crates/paradox-text/src/mc/prepare.rs`, module `wire`). Java
+keeps the addresses of both buffers and passes those (`prepareAt`), so the native side asks the
+JVM nothing per string; a library without that entry point (0.3.0) is called with the buffers
+themselves (`prepare`). The native side reports its version (`nativeVersion`); Java refuses a
+library whose major or minor differs from its own and leaves text to vanilla instead of reading
+a layout it does not know.
 Every native function catches panics and turns them into a neutral answer, with the message kept
 for `ParadoxTextNative.lastError()`.
 

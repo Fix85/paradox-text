@@ -22,6 +22,26 @@ struct TextSession {
     prepared: Prepared,
 }
 
+impl TextSession {
+    /// Decodes `input`, prepares the string and encodes its quads into `out`: the answer of both
+    /// `prepare` entry points.
+    fn prepare(&mut self, input: &[u8], out: &mut [u8]) -> jint {
+        let Some(background) = wire::decode(input, &mut self.styles, &mut self.glyphs) else {
+            return -1;
+        };
+        let TextSession { mc, styles, glyphs, prepared } = self;
+        if mc.prepare(styles, glyphs, background, prepared) == Outcome::Vanilla {
+            return -2;
+        }
+        let pending = !mc.uploads().is_empty();
+        match wire::encode(prepared, mc.epoch(), pending, out) {
+            Ok(n) => n as jint,
+            // The header alone is 40 bytes, so this never collides with -1 or -2.
+            Err(need) => -(need.min(i32::MAX as usize) as jint),
+        }
+    }
+}
+
 unsafe fn session<'a>(handle: jlong) -> Option<&'a mut TextSession> {
     unsafe { (handle as *mut TextSession).as_mut() }
 }
@@ -285,19 +305,38 @@ pub unsafe extern "system" fn Java_com_paradox_text_ParadoxTextNative_prepare(
             return -1;
         };
         let len = (input_len.max(0) as usize).min(inb.len());
-        let Some(background) = wire::decode(&inb[..len], &mut s.styles, &mut s.glyphs) else {
+        s.prepare(&inb[..len], outb)
+    })
+}
+
+/// [`prepare`](Java_com_paradox_text_ParadoxTextNative_prepare) on the memory of the two direct
+/// buffers: `input_len` readable bytes at `input`, `out_capacity` writable bytes at `out`. Same
+/// answers. Java keeps both addresses, so the call asks the JVM nothing: looking a buffer's
+/// address and capacity up costs several JNI round trips per buffer, on every string.
+///
+/// # Safety
+///
+/// Called by the JVM only, with the addresses and sizes of two live, distinct allocations.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paradox_text_ParadoxTextNative_prepareAt(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+    input: jlong,
+    input_len: jint,
+    out: jlong,
+    out_capacity: jint,
+) -> jint {
+    guard(-1, || {
+        let Some(s) = (unsafe { session(handle) }) else {
             return -1;
         };
-        let TextSession { mc, styles, glyphs, prepared } = s;
-        if mc.prepare(styles, glyphs, background, prepared) == Outcome::Vanilla {
-            return -2;
+        if input == 0 || out == 0 || input_len < 0 || out_capacity < 0 {
+            return -1;
         }
-        let pending = !mc.uploads().is_empty();
-        match wire::encode(prepared, mc.epoch(), pending, outb) {
-            Ok(n) => n as jint,
-            // The header alone is 40 bytes, so this never collides with -1 or -2.
-            Err(need) => -(need.min(i32::MAX as usize) as jint),
-        }
+        let inb = unsafe { std::slice::from_raw_parts(input as *const u8, input_len as usize) };
+        let outb = unsafe { std::slice::from_raw_parts_mut(out as *mut u8, out_capacity as usize) };
+        s.prepare(inb, outb)
     })
 }
 
