@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a2340"/>
+      <stop offset="1" stop-color="#141020"/>
+    </linearGradient>
+  </defs>
+  <rect width="16" height="16" rx="3" fill="url(#bg)"/>
+  <!-- shadow, one unit down and right, as vanilla draws it -->
+  <g fill="#3b2f63">
+    <rect x="4" y="4" width="9" height="2"/>
+    <rect x="8" y="6" width="2" height="7"/>
+  </g>
+  <g fill="#f4efff">
+    <rect x="3" y="3" width="9" height="2"/>
+    <rect x="7" y="5" width="2" height="7"/>
+  </g>
+  <rect x="11" y="11" width="2" height="2" fill="#a78bfa"/>
+</svg>

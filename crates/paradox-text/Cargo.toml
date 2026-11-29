@@ -1,0 +1,45 @@
+[package]
+name = "paradox-text"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Minecraft text drawn exactly like vanilla at a fraction of the cost, plus browser-grade UI text, in pure Rust"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Fix85/paradox-text"
+readme = "README.md"
+keywords = ["minecraft", "font", "text", "rendering", "glyph"]
+categories = ["rendering", "text-processing", "game-development"]
+exclude = ["target"]
+
+[dependencies]
+etagere = "0.3"
+harfrust = "0.16.1"
+miniz_oxide = "0.8"
+png = "0.18"
+read-fonts = "0.47.0"
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+skrifa = "0.50.0"
+thiserror = "2.0"
+unicode-bidi = "0.3.18"
+unicode-linebreak = "0.1.5"
+unicode-script = "0.5.9"
+unicode-segmentation = "1.13"
+wuff = "0.2.10"
+zeno = "0.3.3"
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "text_bench"
+harness = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[[bench]]
+name = "mc_bench"
+harness = false

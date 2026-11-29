@@ -1,0 +1,35 @@
+{
+	"schemaVersion": 1,
+	"id": "paradox-text",
+	"version": "${version}",
+	"name": "Paradox Text",
+	"description": "Minecraft text, pixel for pixel like vanilla, prepared by a Rust port of its font pipeline: repeated text costs about a third less per frame and the tab list builds 16x fewer render objects.",
+	"authors": [
+		"Fix85"
+	],
+	"contact": {
+		"homepage": "https://github.com/Fix85/paradox-text",
+		"sources": "https://github.com/Fix85/paradox-text",
+		"issues": "https://github.com/Fix85/paradox-text/issues"
+	},
+	"license": "MIT OR Apache-2.0",
+	"icon": "assets/paradox-text/icon.png",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"com.paradox.text.mod.ParadoxTextMod"
+		]
+	},
+	"mixins": [
+		"paradox-text.mixins.json",
+		"paradox-text-mod.mixins.json"
+	],
+	"depends": {
+		"fabricloader": ">=0.18.0",
+		"minecraft": "~26.2",
+		"java": ">=25"
+	},
+	"breaks": {
+		"paradox": "*"
+	}
+}

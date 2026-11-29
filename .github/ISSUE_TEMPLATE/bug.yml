@@ -1,0 +1,21 @@
+name: Bug
+description: A crash, an error in the log, or anything else that is not a visual difference.
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Minecraft, Fabric Loader, Paradox Text, OS and CPU (x86_64 or ARM).
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log or crash report
+      render: text

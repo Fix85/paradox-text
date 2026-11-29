@@ -1,0 +1,32 @@
+name: Text looks different from vanilla
+description: A string, glyph or HUD element is drawn differently with Paradox Text.
+labels: [vanilla-difference]
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Minecraft, Fabric Loader, Paradox Text.
+      placeholder: 26.2, 0.20.1, 0.3.0
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Where
+      description: The screen, and the resource pack or server where it shows.
+    validations:
+      required: true
+  - type: textarea
+    id: shots
+    attributes:
+      label: Screenshots
+      description: The same screen with enabled=false and enabled=true in config/paradox-text.properties, and the output of tools/compare-shots.py if you can run it.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines
+      description: Lines from latest.log that mention paradox-text.
+      render: text

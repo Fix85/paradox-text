@@ -1,0 +1,12 @@
+{
+	"required": true,
+	"minVersion": "0.8",
+	"package": "com.paradox.text.mod.mixin",
+	"compatibilityLevel": "JAVA_21",
+	"client": [
+		"StatsLogMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}

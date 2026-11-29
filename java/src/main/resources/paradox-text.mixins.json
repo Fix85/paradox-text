@@ -1,0 +1,16 @@
+{
+	"required": true,
+	"minVersion": "0.8",
+	"package": "com.paradox.mixin.text",
+	"compatibilityLevel": "JAVA_21",
+	"client": [
+		"FontManagerPackSyncMixin",
+		"FontMeasureMixin",
+		"FontPrepareTextMixin",
+		"FontSetRandomGlyphMixin",
+		"GameRendererTextFrameMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}

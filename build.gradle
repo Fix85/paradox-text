@@ -1,0 +1,108 @@
+plugins {
+	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+}
+
+version = project.mod_version
+group = 'com.paradox'
+
+base {
+	archivesName = 'paradox-text'
+}
+
+repositories {
+	mavenCentral()
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+
+	testImplementation platform('org.junit:junit-bom:5.13.4')
+	testImplementation 'org.junit.jupiter:junit-jupiter'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+// java/ is the library any host compiles in; mod/ is the Fabric mod around it.
+sourceSets {
+	main {
+		java.srcDirs = ['java/src/main/java', 'mod/src/main/java']
+		resources.srcDirs = ['java/src/main/resources', 'mod/src/main/resources']
+	}
+	test {
+		java.srcDirs = ['java/src/test/java']
+		resources.srcDirs = []
+	}
+}
+
+java {
+	toolchain.languageVersion = JavaLanguageVersion.of(25)
+	withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+	options.encoding = 'UTF-8'
+	options.release = 25
+}
+
+test {
+	useJUnitPlatform()
+}
+
+/*
+ * Natives. The jar carries libparadox_text for every platform under natives/<os>-<arch>/.
+ * Locally only the host platform is built (cargo, release profile). CI builds each platform on
+ * its own runner and passes the lot with -PnativesDir=<dir>, laid out the same way.
+ */
+static String hostPlatform() {
+	String os = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+	String arch = System.getProperty('os.arch').toLowerCase(Locale.ROOT)
+	String o = os.contains('win') ? 'windows' : (os.contains('mac') ? 'macos' : 'linux')
+	String a = (arch in ['amd64', 'x86_64']) ? 'x86_64' : ((arch in ['aarch64', 'arm64']) ? 'aarch64' : arch)
+	return "${o}-${a}"
+}
+
+def prebuilt = project.findProperty('nativesDir')
+def nativesDir = prebuilt != null ? file(prebuilt) : layout.buildDirectory.dir('natives').get().asFile
+
+def cargoNative = tasks.register('cargoNative', Exec) {
+	description = 'Builds libparadox_text for this machine.'
+	workingDir = rootDir
+	commandLine 'cargo', 'build', '--release', '--locked', '-p', 'paradox-text-native'
+	inputs.files(fileTree('crates') { include '**/*.rs', '**/Cargo.toml' }, 'Cargo.toml', 'Cargo.lock')
+	outputs.file("target/release/${System.mapLibraryName('paradox_text')}")
+}
+
+def hostNatives = tasks.register('hostNatives', Copy) {
+	description = 'Puts the host build of libparadox_text where the jar picks natives up.'
+	dependsOn cargoNative
+	from("target/release") {
+		include System.mapLibraryName('paradox_text')
+	}
+	into new File(nativesDir, hostPlatform())
+}
+
+processResources {
+	inputs.property 'version', project.version
+	filesMatching('fabric.mod.json') {
+		expand 'version': project.version
+	}
+	if (prebuilt == null) {
+		dependsOn hostNatives
+	}
+	from(nativesDir) {
+		into 'natives'
+	}
+}
+
+jar {
+	from('LICENSE-MIT', 'LICENSE-APACHE')
+}
+
+loom {
+	runs {
+		client {
+			// The library from cargo, so a Rust change needs no jar rebuild.
+			vmArg "-Dparadox.text.native=${rootDir}/target/release/${System.mapLibraryName('paradox_text')}"
+		}
+	}
+}

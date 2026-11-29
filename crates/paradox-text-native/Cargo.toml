@@ -1,0 +1,17 @@
+[package]
+name = "paradox-text-native"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.85"
+description = "The ready-made native library (libparadox_text) the Paradox Text mod loads"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Fix85/paradox-text"
+publish = false
+
+[lib]
+# libparadox_text.so / paradox_text.dll / libparadox_text.dylib
+name = "paradox_text"
+crate-type = ["cdylib"]
+
+[dependencies]
+paradox-text-jni = { path = "../paradox-text-jni" }
