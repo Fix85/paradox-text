@@ -13,7 +13,7 @@ pub struct CpuAtlas {
 impl CpuAtlas {
     /// Applies every queued upload of `mc`.
     pub fn sync(&mut self, mc: &mut McText) {
-        let uploads: Vec<McUpload> = mc.uploads().drain(..).collect();
+        let uploads: Vec<McUpload> = std::mem::take(mc.uploads());
         for u in uploads {
             let page = u.page as usize;
             while self.pages.len() <= page {
