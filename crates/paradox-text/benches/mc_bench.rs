@@ -99,6 +99,24 @@ fn bench(c: &mut Criterion) {
         })
     });
 
+    // The same round trip as the game makes it: bytes in, bytes out.
+    c.bench_function("mc/prepare_wire_changing_line", |b| {
+        let mut line = input.clone();
+        let mut n = 0u32;
+        let digit = wire::IN_HEADER + wire::IN_GLYPH;
+        b.iter(|| {
+            // Another digit every time, like a line of the debug screen: never the line before.
+            n = n.wrapping_add(1);
+            let cp = u32::from(b'0') + n % 10;
+            line[digit..digit + 4].copy_from_slice(&cp.to_le_bytes());
+            black_box(mc.prepare_wire(black_box(&line), &mut buf))
+        })
+    });
+    // And a line asked for again and again: answered from the bytes kept for it.
+    c.bench_function("mc/prepare_wire_repeated_line", |b| {
+        b.iter(|| black_box(mc.prepare_wire(black_box(&input), &mut buf)))
+    });
+
     let mut group = c.benchmark_group("mc/reload");
     group.sample_size(10);
     group.bench_function("vanilla_fonts", |b| {

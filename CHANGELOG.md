@@ -6,6 +6,36 @@ bumps the minor version (major from 1.0 on).
 
 ## Unreleased
 
+- Text that repeats from frame to frame, the debug screen and the tab list above all, costs next
+  to nothing to measure and prepare. Java only: the native library and the byte layouts are the
+  same, and so is every quad.
+  - `Font.width(String)` finds the string by `hashCode` and `equals` instead of walking its
+    characters. The debug screen asks twice per line and frame.
+  - New mixin `ClientLanguageVisualOrderMixin`: text that was put in visual order the frame before
+    gets the same sequence again instead of another bidi pass. That sequence, and every line
+    `Font.split` returns, remembers its width and the text prepared from it, so `Font.width` and
+    `Font.prepareText` of a repeated line read a field: no walk, no lookup, no JNI call. Drawn at
+    the same place in the same colour, it allocates nothing. Hosts that list the mixins themselves
+    add this one.
+  - A string enters the prepared-string cache the second frame it is drawn. Lines that change
+    every frame (coordinates, counters) used to stay there for 600 frames each; the width cache,
+    which they filled until it was emptied whole, now drops them first.
+  - Negative widths (negative `space` providers) are cached like any other.
+- A string that does reach the native side (a line of the debug screen whose number just
+  changed, a name new to the tab list) is prepared with less work there. Same quads, same byte
+  layouts, same JNI entry points: a library built from this works with the 0.3.0 classes.
+  - New `McText::prepare_wire`: the string is read from the input bytes in place and its quads
+    are written once, into the two blocks of the output. It replaces a decoded list on the way
+    in and a list of quads taken apart field by field on the way out; `prepare`, `wire::decode`
+    and `wire::encode` stay, and produce the same bytes.
+  - A line asked for a second time has its output kept, and is answered with a copy from the
+    third time on (`McText::repeated_lines` counts them). Kept lines go with the atlas epoch and
+    the fonts; obfuscated text is never kept.
+  - Code points below 128 resolve through a table in the font itself.
+- Fixed: the `Font.split` cache was keyed on what a text looks like, so it could return the
+  lines of another text that looked the same but had other click or hover events. Cached lines
+  are now handed out only to a text with equal styles.
+
 - Less work per string, with the same quads and the same byte layouts.
   - A cache miss no longer asks the JVM for the address and capacity of its two buffers: Java
     keeps the addresses and calls the new `ParadoxTextNative.prepareAt`. `prepare` stays, and is

@@ -10,6 +10,12 @@ package com.paradox.text;
  * An entry's key, those fields and its frame of last use sit side by side in one array, so a hit
  * reads one place in it and one reference, whatever the size of the table.
  *
+ * <p>A string enters the table the second frame it is drawn. Until then it waits in a small
+ * nursery, where a string that was not drawn again in the frame after it came gives up its
+ * place: a line that changes every frame (coordinates and counters on the debug screen) is
+ * prepared once, drawn, and gone with its slot, instead of staying in the table for
+ * {@link #STALE_FRAMES} frames next to the text that does repeat.
+ *
  * <p>Strings vanilla has to draw (a {@code ttf} glyph) are cached too, as {@link #VANILLA}, so they
  * do not reach the native side every frame either. Entries not used for {@link #STALE_FRAMES}
  * frames go when the table fills; everything goes when the atlas epoch moves or fonts reload.
@@ -25,14 +31,20 @@ final class PreparedTextCache {
 	 * then length and frame of last use, each pair as the high and low half of one long.
 	 */
 	private static final int ENTRY = 3;
+	/** Entries of the nursery, a power of two. */
+	static final int NURSERY = 1024;
 
 	private long[] table = new long[(1 << 13) * ENTRY];
 	/** One value per entry; its length is the capacity, a power of two. */
 	private Object[] values = new Object[1 << 13];
+	/** The nursery, laid out like {@link #table}; the frame is the one the string was put in. */
+	private final long[] young = new long[NURSERY * ENTRY];
+	private final Object[] youngValues = new Object[NURSERY];
 	private int size;
 	private long bytes;
 	private int frame;
 	private long epoch = Long.MIN_VALUE;
+	private int generation = 1;
 
 	static long key(long hash, int length, int color, int background, boolean shadow) {
 		long k = hash ^ (((long) color << 32) | (background & 0xFFFFFFFFL)) * 0x9E3779B97F4A7C15L;
@@ -49,30 +61,105 @@ final class PreparedTextCache {
 		frame++;
 	}
 
+	/**
+	 * Moves whenever everything cached stops being valid (atlas epoch, font reload). What was
+	 * handed out under an earlier value must not be drawn again; never 0.
+	 */
+	int generation() {
+		return generation;
+	}
+
 	Object get(long key, int length, int color, int background) {
+		long tint = pair(color, background);
+		int i = find(key, tint, length);
+		if (i >= 0) {
+			table[i * ENTRY + 2] = pair(length, frame);
+			return values[i];
+		}
+		return young(key, tint, length);
+	}
+
+	/** Index of the entry in the table, or -1. */
+	private int find(long key, long tint, int length) {
 		long[] t = table;
 		int mask = values.length - 1;
-		long tint = pair(color, background);
 		int i = (int) (key ^ (key >>> 32)) & mask;
 		while (true) {
 			int at = i * ENTRY;
 			long k = t[at];
 			if (k == 0) {
-				return null;
+				return -1;
 			}
 			if (k == key && t[at + 1] == tint && (int) (t[at + 2] >>> 32) == length) {
-				t[at + 2] = pair(length, frame);
-				return values[i];
+				return i;
 			}
 			i = (i + 1) & mask;
 		}
 	}
 
+	private static int youngIndex(long key) {
+		return (int) (key ^ (key >>> 29)) & (NURSERY - 1);
+	}
+
+	/** The nursery's answer; a string found there in a later frame than it was put moves to the table. */
+	private Object young(long key, long tint, int length) {
+		int i = youngIndex(key);
+		int at = i * ENTRY;
+		long[] y = young;
+		if (key == 0 || y[at] != key || y[at + 1] != tint || (int) (y[at + 2] >>> 32) != length) {
+			return null;
+		}
+		Object value = youngValues[i];
+		if ((int) y[at + 2] != frame) {
+			y[at] = 0;
+			youngValues[i] = null;
+			admit(key, tint, length, value);
+		}
+		return value;
+	}
+
+	/** Keeps {@code value} for a string {@link #get} did not have. */
 	void put(long key, int length, int color, int background, Object value) {
+		long tint = pair(color, background);
+		int i = find(key, tint, length);
+		if (i >= 0) {
+			if (values[i] instanceof TextGeometry old) {
+				bytes -= old.bytes;
+			}
+			if (value instanceof TextGeometry g) {
+				bytes += g.bytes;
+			}
+			values[i] = value;
+			table[i * ENTRY + 2] = pair(length, frame);
+			return;
+		}
+		i = youngIndex(key);
+		int at = i * ENTRY;
+		long[] y = young;
+		boolean same = y[at] == key && y[at + 1] == tint && (int) (y[at + 2] >>> 32) == length;
+		if (!same && y[at] != 0 && frame - (int) y[at + 2] < 2) {
+			// Another string waits here since this frame or the last, and may be drawn again before
+			// this frame ends. It keeps the place: were the newer string to take it, two strings
+			// drawn in the same order every frame would push each other out for ever. This one is
+			// prepared again next time, when the place is free.
+			return;
+		}
+		y[at] = key;
+		y[at + 1] = tint;
+		y[at + 2] = pair(length, frame);
+		youngValues[i] = value;
+	}
+
+	/** Puts a string straight into the table, as {@link #get} does for one that repeats. */
+	void admit(long key, int length, int color, int background, Object value) {
+		admit(key, pair(color, background), length, value);
+	}
+
+	private void admit(long key, long tint, int length, Object value) {
 		if ((size + 1) * 4 > values.length * 3 || bytes > MAX_BYTES) {
 			rebuild();
 		}
-		insert(key, pair(color, background), pair(length, frame), value);
+		insert(key, tint, pair(length, frame), value);
 	}
 
 	/** {@code tint} is colour and background, {@code stamp} length and frame of last use. */
@@ -135,6 +222,7 @@ final class PreparedTextCache {
 		}
 	}
 
+	/** Strings in the table; the nursery is not counted. */
 	int size() {
 		return size;
 	}
@@ -144,7 +232,13 @@ final class PreparedTextCache {
 			java.util.Arrays.fill(table, 0L);
 			java.util.Arrays.fill(values, null);
 		}
+		java.util.Arrays.fill(young, 0L);
+		java.util.Arrays.fill(youngValues, null);
 		size = 0;
 		bytes = 0;
+		generation++;
+		if (generation == 0) {
+			generation = 1;
+		}
 	}
 }

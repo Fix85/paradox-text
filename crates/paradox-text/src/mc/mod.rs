@@ -20,6 +20,7 @@
 pub mod atlas;
 pub mod cpu;
 pub mod glyph;
+mod lines;
 pub mod loader;
 pub mod prepare;
 pub mod provider;
@@ -31,28 +32,45 @@ pub use glyph::{DELEGATE, GlyphDef, MISSING, Pixels, WHITE};
 pub use loader::{LoadReport, PackSet};
 pub use prepare::{
     BOLD, GlyphRef, ITALIC, OBFUSCATED, Outcome, Prepared, Q_EFFECT, Q_EXTRA, Q_ITALIC, Quad, Run,
-    STRIKETHROUGH, StyleRef, UNDERLINE,
+    STRIKETHROUGH, StyleRef, UNDERLINE, WireAnswer,
 };
 pub use provider::{Provider, Sheet};
 
 use glyph::mth_ceil;
 
 const PAGE_COUNT: usize = 0x11_0000 >> 8;
+/// Code points below this are resolved through [`FontSet::ascii`].
+const ASCII: usize = 128;
 /// Resolution cache entry: not looked up yet.
 const UNRESOLVED: u32 = 0;
 /// Resolution cache entry: drawn by vanilla.
 const CACHED_DELEGATE: u32 = 1;
 
 /// One font (`assets/<ns>/font/<name>.json` after all packs and references are merged).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct FontSet {
     /// Provider indices, highest priority first.
     providers: Vec<u32>,
-    /// Code point page table: `cache[cp >> 8][cp & 255]`, see [`UNRESOLVED`].
+    /// The resolution cache of the code points below [`ASCII`], in the font itself: most of what
+    /// a HUD draws (every line of the debug screen, names and numbers of the tab list) is found
+    /// with one read here instead of a walk down the page table. Entries as in `cache`.
+    ascii: [u32; ASCII],
+    /// Code point page table for the rest: `cache[cp >> 8][cp & 255]`, see [`UNRESOLVED`].
     cache: Vec<Option<Box<[u32; 256]>>>,
     /// For `§k` (built on first use): the font's code points in order, grouped by the
     /// `ceil(advance)` of their glyph, each already as the glyph a pick of it draws.
     by_width: Option<FxHashMap<i32, Vec<u32>>>,
+}
+
+impl Default for FontSet {
+    fn default() -> Self {
+        Self {
+            providers: Vec::new(),
+            ascii: [UNRESOLVED; ASCII],
+            cache: Vec::new(),
+            by_width: None,
+        }
+    }
 }
 
 /// Counters for diagnostics and the benchmark report.
@@ -91,6 +109,8 @@ pub struct McText {
     prepared: u64,
     delegated: u64,
     scratch_effects: Vec<prepare::Effect>,
+    /// What [`McText::prepare_wire`] keeps between strings.
+    wire: prepare::WireScratch,
 }
 
 impl Default for McText {
@@ -116,6 +136,7 @@ impl McText {
             prepared: 0,
             delegated: 0,
             scratch_effects: Vec::new(),
+            wire: prepare::WireScratch::default(),
         };
         s.clear_tables();
         s
@@ -136,6 +157,7 @@ impl McText {
         self.atlas.reset();
         self.slots.resize(self.glyphs.len(), None);
         self.placed = 0;
+        self.wire.forget_lines();
     }
 
     /// Starts a resource reload: forgets every font and glyph and clears the atlas.
@@ -317,12 +339,17 @@ impl McText {
     #[inline]
     pub fn resolve(&mut self, font: u32, cp: u32) -> u32 {
         if let Some(set) = self.fonts.get(font as usize) {
-            if let Some(Some(page)) = set.cache.get((cp >> 8) as usize) {
-                match page[(cp & 255) as usize] {
-                    UNRESOLVED => {}
-                    CACHED_DELEGATE => return DELEGATE,
-                    hit => return hit - 2,
-                }
+            let cached = if (cp as usize) < ASCII {
+                set.ascii[cp as usize]
+            } else if let Some(Some(page)) = set.cache.get((cp >> 8) as usize) {
+                page[(cp & 255) as usize]
+            } else {
+                UNRESOLVED
+            };
+            match cached {
+                UNRESOLVED => {}
+                CACHED_DELEGATE => return DELEGATE,
+                hit => return hit - 2,
             }
         }
         self.resolve_slow(font, cp)
@@ -335,10 +362,6 @@ impl McText {
             return MISSING;
         }
         let set = &mut self.fonts[font];
-        if set.cache.is_empty() {
-            set.cache.resize_with(PAGE_COUNT, || None);
-        }
-        let page = set.cache[(cp >> 8) as usize].get_or_insert_with(|| Box::new([UNRESOLVED; 256]));
         let mut found = MISSING;
         for &p in &set.providers {
             if let Some(&g) = self.providers[p as usize].map.get(&cp) {
@@ -346,7 +369,16 @@ impl McText {
                 break;
             }
         }
-        page[(cp & 255) as usize] = if found == DELEGATE { CACHED_DELEGATE } else { found + 2 };
+        let cached = if found == DELEGATE { CACHED_DELEGATE } else { found + 2 };
+        if (cp as usize) < ASCII {
+            set.ascii[cp as usize] = cached;
+        } else {
+            if set.cache.is_empty() {
+                set.cache.resize_with(PAGE_COUNT, || None);
+            }
+            let page = set.cache[(cp >> 8) as usize].get_or_insert_with(|| Box::new([UNRESOLVED; 256]));
+            page[(cp & 255) as usize] = cached;
+        }
         found
     }
 
@@ -461,6 +493,7 @@ impl McText {
         if self.atlas.reset_if_full() {
             self.slots.iter_mut().for_each(|s| *s = None);
             self.placed = 0;
+            self.wire.forget_lines();
         }
         self.atlas.epoch()
     }
@@ -474,6 +507,12 @@ impl McText {
     /// Pixel copies waiting for the GPU, oldest first; the caller drains the vector.
     pub fn uploads(&mut self) -> &mut Vec<McUpload> {
         self.atlas.uploads()
+    }
+
+    /// Strings [`McText::prepare_wire`] answered with the output it kept for the same input,
+    /// without preparing them again.
+    pub fn repeated_lines(&self) -> u64 {
+        self.wire.repeated_lines()
     }
 
     /// Glyph definition by index.

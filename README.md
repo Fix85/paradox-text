@@ -76,8 +76,8 @@ so in the log.
 - Fonts of other mods, and the sign font that filters "fishy" characters: vanilla draws them.
 - `ttf` glyphs (FreeType hinted): handed back to vanilla string by string.
 - Hit tests for clickable chat (`includeEmpty`): they need vanilla's per-glyph areas.
-- Text widths: vanilla measures, from the same pack data, so layout never shifts. Repeated
-  measurements of the same text are cached.
+- Text widths, line wrapping and bidi reordering: vanilla works them out, so layout never shifts.
+  Its results for text that repeats are cached.
 
 ## For developers
 

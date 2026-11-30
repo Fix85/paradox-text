@@ -23,18 +23,38 @@ import org.jspecify.annotations.Nullable;
  * <p>A string usually draws from a single page, and then this object is that page's renderable
  * too: a cache hit costs this one allocation, drawn or not. Only a string that spans pages gets a
  * {@link Run} per page.
+ *
+ * <p>Nothing here changes once it is worked out, so text that is drawn again at the same place
+ * (a {@link ParadoxSequence} keeps what it was prepared to) is this very object again, with the
+ * bounds and page runs it already has: such a frame allocates nothing for it.
  */
 final class ParadoxPreparedText implements Font.PreparedText, TextRenderable {
 	private final TextGeometry geometry;
 	private final ParadoxTextAtlas atlas;
 	private final float x;
 	private final float y;
+	/** {@link #bounds()} once asked for; {@code null} is an answer too, hence the flag. */
+	private @Nullable ScreenRectangle bounds;
+	private boolean boundsKnown;
+	/** The page runs of a string that spans pages, once visited. */
+	private Run @Nullable [] pages;
 
 	ParadoxPreparedText(TextGeometry geometry, ParadoxTextAtlas atlas, float x, float y) {
 		this.geometry = geometry;
 		this.atlas = atlas;
 		this.x = x;
 		this.y = y;
+	}
+
+	/** Whether this is the text at exactly ({@code x}, {@code y}), to the bit. */
+	boolean isAt(float x, float y) {
+		return Float.floatToRawIntBits(this.x) == Float.floatToRawIntBits(x)
+				&& Float.floatToRawIntBits(this.y) == Float.floatToRawIntBits(y);
+	}
+
+	/** The same text at another origin. */
+	ParadoxPreparedText at(float x, float y) {
+		return new ParadoxPreparedText(geometry, atlas, x, y);
 	}
 
 	@Override
@@ -44,16 +64,32 @@ final class ParadoxPreparedText implements Font.PreparedText, TextRenderable {
 			visitor.acceptEffect(this);
 			return;
 		}
-		int start = 0;
-		for (int i = 0; i < runs.length; i += 2) {
-			int end = runs[i + 1];
-			visitor.acceptEffect(new Run(geometry, atlas.page(runs[i]), start, end, x, y));
-			start = end;
+		Run[] pages = this.pages;
+		if (pages == null) {
+			pages = new Run[runs.length / 2];
+			int start = 0;
+			for (int i = 0; i < pages.length; i++) {
+				int end = runs[i * 2 + 1];
+				pages[i] = new Run(geometry, atlas.page(runs[i * 2]), start, end, x, y);
+				start = end;
+			}
+			this.pages = pages;
+		}
+		for (Run run : pages) {
+			visitor.acceptEffect(run);
 		}
 	}
 
 	@Override
 	public @Nullable ScreenRectangle bounds() {
+		if (!boundsKnown) {
+			bounds = computeBounds();
+			boundsKnown = true;
+		}
+		return bounds;
+	}
+
+	private @Nullable ScreenRectangle computeBounds() {
 		if (!geometry.hasBounds) {
 			return null;
 		}

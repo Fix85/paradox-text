@@ -4,6 +4,7 @@
 	"package": "com.paradox.mixin.text",
 	"compatibilityLevel": "JAVA_21",
 	"client": [
+		"ClientLanguageVisualOrderMixin",
 		"FontManagerPackSyncMixin",
 		"FontMeasureMixin",
 		"FontPrepareTextMixin",

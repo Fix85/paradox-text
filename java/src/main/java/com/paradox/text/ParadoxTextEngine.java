@@ -2,6 +2,7 @@ package com.paradox.text;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
+import net.minecraft.locale.Language;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.FormattedCharSequence;
 import org.jspecify.annotations.Nullable;
@@ -64,6 +65,8 @@ public final class ParadoxTextEngine {
 
 	private long statNanos, statCalls, statHits, statNative, statVanilla, vanillaNanos, vanillaCalls;
 	private boolean bypass;
+	/** Between {@link #beginFrame} and {@link #endFrame}: the frame is being built. */
+	private boolean inFrame;
 	private long frames;
 	/** The thread that renders frames; the native session is only ever used from it. */
 	private Thread renderThread;
@@ -151,6 +154,13 @@ public final class ParadoxTextEngine {
 		}
 		cache.observeEpoch(ParadoxTextNative.beginFrame(handle));
 		cache.nextFrame();
+		measures.nextFrame();
+		inFrame = true;
+	}
+
+	/** Once per frame, after everything was drawn. */
+	public void endFrame() {
+		inFrame = false;
 	}
 
 	/**
@@ -183,27 +193,78 @@ public final class ParadoxTextEngine {
 
 	private Font.@Nullable PreparedText prepare0(FormattedCharSequence text, float x, float y,
 			int color, boolean dropShadow, int background) {
+		// A sequence the caches handed out is the same object on every frame its text repeats, and
+		// keeps what it was prepared to: the usual answer for HUD text is right here.
+		ParadoxSequence seq = text instanceof ParadoxSequence s ? s : null;
+		if (seq != null && seq.preparedFor(cache.generation(), color, background, dropShadow)) {
+			statHits++;
+			ParadoxPreparedText kept = seq.prepared;
+			if (kept == null) {
+				statVanilla++;
+				return null;
+			}
+			if (!kept.isAt(x, y)) {
+				kept = kept.at(x, y);
+				seq.prepared = kept;
+			}
+			return kept;
+		}
+
 		TextHasher h = hasher;
-		h.reset();
-		text.accept(h);
-		if (h.vanilla) {
+		boolean walked = seq == null || !seq.hashed;
+		long hash;
+		int length;
+		boolean vanilla;
+		boolean obfuscated;
+		if (walked) {
+			h.reset();
+			text.accept(h);
+			hash = h.hash;
+			length = h.length;
+			vanilla = h.vanilla;
+			obfuscated = h.obfuscated;
+			if (seq != null) {
+				seq.remember(hash, length, vanilla, obfuscated);
+			}
+		} else {
+			hash = seq.hash;
+			length = seq.length;
+			vanilla = seq.vanilla;
+			obfuscated = seq.obfuscated;
+		}
+		if (vanilla) {
 			statVanilla++;
+			if (seq != null) {
+				seq.keep(null, cache.generation(), color, background, dropShadow);
+			}
 			return null;
 		}
 		long key = 0;
-		if (!h.obfuscated) {
-			key = PreparedTextCache.key(h.hash, h.length, color, background, dropShadow);
-			Object hit = cache.get(key, h.length, color, background);
+		if (!obfuscated) {
+			key = PreparedTextCache.key(hash, length, color, background, dropShadow);
+			Object hit = cache.get(key, length, color, background);
 			if (hit != null) {
 				statHits++;
 				if (hit == PreparedTextCache.VANILLA) {
 					statVanilla++;
+					if (seq != null) {
+						seq.keep(null, cache.generation(), color, background, dropShadow);
+					}
 					return null;
 				}
-				return new ParadoxPreparedText((TextGeometry) hit, atlas, x, y);
+				ParadoxPreparedText prepared = new ParadoxPreparedText((TextGeometry) hit, atlas, x, y);
+				if (seq != null) {
+					seq.keep(prepared, cache.generation(), color, background, dropShadow);
+				}
+				return prepared;
 			}
 		}
 
+		// The native side needs the code points and styles themselves.
+		if (!walked) {
+			h.reset();
+			text.accept(h);
+		}
 		TextEncoder enc = encoder;
 		int inLength = enc.encode(h, color, dropShadow, background);
 		int written;
@@ -221,7 +282,10 @@ public final class ParadoxTextEngine {
 			// -2: a glyph only vanilla has. An atlas that filled up resets next frame, and the epoch
 			// change then drops this verdict with everything else.
 			if (written == -2 && key != 0) {
-				cache.put(key, h.length, color, background, PreparedTextCache.VANILLA);
+				cache.put(key, length, color, background, PreparedTextCache.VANILLA);
+				if (seq != null) {
+					seq.keep(null, cache.generation(), color, background, dropShadow);
+				}
 			}
 			statVanilla++;
 			return null;
@@ -231,10 +295,14 @@ public final class ParadoxTextEngine {
 		}
 		cache.observeEpoch(TextGeometry.epochOf(out));
 		TextGeometry geometry = TextGeometry.read(outInts, outFloats);
+		ParadoxPreparedText prepared = new ParadoxPreparedText(geometry, atlas, x, y);
 		if (key != 0 && !geometry.volatileText) {
-			cache.put(key, h.length, color, background, geometry);
+			cache.put(key, length, color, background, geometry);
+			if (seq != null) {
+				seq.keep(prepared, cache.generation(), color, background, dropShadow);
+			}
 		}
-		return new ParadoxPreparedText(geometry, atlas, x, y);
+		return prepared;
 	}
 
 	/** The native call for the encoded string, on buffer addresses when the library takes them. */
@@ -268,6 +336,20 @@ public final class ParadoxTextEngine {
 		}
 		Minecraft mc = Minecraft.getInstance();
 		return mc != null && font == mc.font ? measures : null;
+	}
+
+	/**
+	 * The measure cache when it may answer {@code language.getVisualOrder}: while a frame is being
+	 * built on the render thread, for the language in use, with paradox-text active. Text that is
+	 * reordered outside a frame (a chat line as it arrives, a screen being laid out) is worked
+	 * out once and kept by its owner, so it stays vanilla's own.
+	 */
+	public @Nullable TextMeasureCache visuals(Object language) {
+		if (!inFrame || !fontsReady || bypass || Thread.currentThread() != renderThread
+				|| language != Language.getInstance()) {
+			return null;
+		}
+		return measures;
 	}
 
 	/** Drops cached strings so the next prepares go native (benchmarks of the miss path). */

@@ -7,8 +7,7 @@
 //! [`takeUploads`](Java_com_paradox_text_ParadoxTextNative_takeUploads).
 
 use jni_sys::{JNIEnv, jboolean, jbyteArray, jclass, jfloatArray, jint, jintArray, jlong, jobject, jsize};
-use paradox_text::mc::prepare::wire;
-use paradox_text::mc::{GlyphRef, McText, Outcome, Prepared, StyleRef};
+use paradox_text::mc::{McText, WireAnswer};
 
 use crate::{Env, fail, flag, guard};
 
@@ -17,28 +16,32 @@ const MAX_PAGES: usize = 16;
 
 struct TextSession {
     mc: McText,
-    styles: Vec<StyleRef>,
-    glyphs: Vec<GlyphRef>,
-    prepared: Prepared,
 }
 
 impl TextSession {
-    /// Decodes `input`, prepares the string and encodes its quads into `out`: the answer of both
-    /// `prepare` entry points.
+    fn new() -> Self {
+        Self { mc: McText::new(MAX_PAGES) }
+    }
+
+    /// The answer of both `prepare` entry points. The string is prepared from and into the two
+    /// buffers ([`McText::prepare_wire`]): its glyph records are read where the host wrote them,
+    /// and its quads leave as the two blocks the host reads, with no list decoded on the way in
+    /// or taken apart on the way out.
     fn prepare(&mut self, input: &[u8], out: &mut [u8]) -> jint {
-        let Some(background) = wire::decode(input, &mut self.styles, &mut self.glyphs) else {
-            return -1;
-        };
-        let TextSession { mc, styles, glyphs, prepared } = self;
-        if mc.prepare(styles, glyphs, background, prepared) == Outcome::Vanilla {
-            return -2;
-        }
-        let pending = !mc.uploads().is_empty();
-        match wire::encode(prepared, mc.epoch(), pending, out) {
-            Ok(n) => n as jint,
-            // The header alone is 40 bytes, so this never collides with -1 or -2.
-            Err(need) => -(need.min(i32::MAX as usize) as jint),
-        }
+        answer(self.mc.prepare_wire(input, out))
+    }
+}
+
+/// A [`WireAnswer`] as the number Java gets: the bytes written, `-n` when the output needs `n`
+/// bytes, `-1` for a malformed input, `-2` when vanilla must draw the string.
+fn answer(answer: WireAnswer) -> jint {
+    match answer {
+        // Never more than the output holds, and Java gives its capacity as an `int`.
+        WireAnswer::Written(n) => n.min(i32::MAX as usize) as jint,
+        // The header alone is 40 bytes, so this never collides with -1 or -2.
+        WireAnswer::Grow(need) => -(need.min(i32::MAX as usize) as jint),
+        WireAnswer::Malformed => -1,
+        WireAnswer::Vanilla => -2,
     }
 }
 
@@ -78,15 +81,7 @@ fn codepoints(v: &[i32]) -> Vec<u32> {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_com_paradox_text_ParadoxTextNative_create(_env: *mut JNIEnv, _class: jclass) -> jlong {
-    guard(0, || {
-        let s = TextSession {
-            mc: McText::new(MAX_PAGES),
-            styles: Vec::with_capacity(16),
-            glyphs: Vec::with_capacity(256),
-            prepared: Prepared::default(),
-        };
-        Box::into_raw(Box::new(s)) as jlong
-    })
+    guard(0, || Box::into_raw(Box::new(TextSession::new())) as jlong)
 }
 
 #[unsafe(no_mangle)]
@@ -407,4 +402,76 @@ pub unsafe extern "system" fn Java_com_paradox_text_ParadoxTextNative_stats(
         ];
         flag(unsafe { env.set_ints(out, &v) })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use paradox_text::mc::prepare::wire;
+    use paradox_text::mc::{GlyphRef, StyleRef};
+
+    use super::*;
+
+    /// The input for `text` in font `font`, white with its shadow.
+    fn line(font: u32, text: &str) -> Vec<u8> {
+        let style = StyleRef { font, color: 0xFFFF_FFFF, shadow: 0xFF3F_3F3F, flags: 0 };
+        let glyphs: Vec<GlyphRef> = text
+            .chars()
+            .enumerate()
+            .map(|(i, c)| GlyphRef { codepoint: c as u32, style: 0, first: i == 0 })
+            .collect();
+        wire::encode_input(&[style], &glyphs, 0)
+    }
+
+    #[test]
+    fn answers_are_the_numbers_java_reads() {
+        assert_eq!(answer(WireAnswer::Written(0)), 0);
+        assert_eq!(answer(WireAnswer::Written(wire::OUT_HEADER)), 40);
+        assert_eq!(answer(WireAnswer::Grow(wire::OUT_HEADER)), -40);
+        assert_eq!(answer(WireAnswer::Grow(65_536)), -65_536);
+        // A size no `int` holds still says "larger", and is never mistaken for -1 or -2.
+        assert_eq!(answer(WireAnswer::Grow(usize::MAX)), -i32::MAX);
+        assert_eq!(answer(WireAnswer::Malformed), -1);
+        assert_eq!(answer(WireAnswer::Vanilla), -2);
+    }
+
+    #[test]
+    fn a_string_is_prepared_on_the_two_buffers() {
+        let mut session = TextSession::new();
+        // No fonts are loaded: font 0 draws vanilla's missing-glyph box for every code point.
+        let input = line(0, "F3");
+        let want = wire::OUT_HEADER + wire::OUT_RUN + 4 * wire::OUT_QUAD;
+        let mut first = vec![0xA5u8; want + 8];
+        assert_eq!(session.prepare(&input, &mut first), want as jint);
+        // Two glyphs with their shadows, on one page.
+        assert_eq!(first[..4], 4u32.to_le_bytes());
+        assert_eq!(first[4..8], 1u32.to_le_bytes());
+        assert!(first[want..].iter().all(|&b| b == 0xA5));
+        // The same line again is the same bytes: prepared, then copied from what was kept.
+        for _ in 0..3 {
+            let mut again = vec![0xA5u8; want + 8];
+            assert_eq!(session.prepare(&input, &mut again), want as jint);
+            assert_eq!(again, first);
+        }
+        assert_eq!(session.mc.repeated_lines(), 2);
+    }
+
+    #[test]
+    fn a_buffer_too_small_a_broken_input_and_a_glyph_of_the_games() {
+        let mut session = TextSession::new();
+        let input = line(0, "F3");
+        let want = wire::OUT_HEADER + wire::OUT_RUN + 4 * wire::OUT_QUAD;
+        let mut short = vec![0xA5u8; want - 1];
+        assert_eq!(session.prepare(&input, &mut short), -(want as jint));
+        assert!(short.iter().all(|&b| b == 0xA5));
+        assert_eq!(session.prepare(&input, &mut []), -(want as jint));
+
+        let mut out = vec![0u8; 1024];
+        assert_eq!(session.prepare(&input[..input.len() - 1], &mut out), -1);
+        assert_eq!(session.prepare(&[], &mut out), -1);
+
+        let font = session.mc.define_font("t:ttf");
+        session.mc.add_delegate(font, &[u32::from(b'A')]);
+        assert_eq!(session.prepare(&line(font, "A"), &mut out), -2);
+        assert!(session.prepare(&line(font, "B"), &mut out) > 0);
+    }
 }
